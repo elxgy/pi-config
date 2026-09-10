@@ -1,0 +1,85 @@
+{
+  "lastChangelogVersion": "0.85.1",
+  "theme": "pengus",
+  "externalEditor": "zeditor --wait",
+  "defaultProvider": "opencode-go",
+  "defaultModel": "muse-spark-1.3-contributor",
+  "defaultThinkingLevel": "medium",
+  "defaultTools": [
+    "read",
+    "bash",
+    "edit",
+    "write",
+    "grep",
+    "find",
+    "ls"
+  ],
+  "tuiMode": "fullscreen",
+  "packages": [
+    "npm:pi-web-access",
+    "npm:@juicesharp/rpiv-ask-user-question",
+    "npm:@juicesharp/rpiv-todo",
+    "npm:pi-subagents",
+    "npm:pi-lens",
+    "npm:pi-simplify",
+    "npm:pi-mcp-adapter",
+    "npm:pi-tool-display",
+    "npm:pi-zentui"
+  ],
+  "enabledModels": [
+    "opencode/mimo-v2.5-free",
+    "opencode/nemotron-3-ultra-free",
+    "opencode/nemotron-3.5-lightning-free",
+    "opencode/muse-spark-1.2-contributor-free",
+    "opencode/muse-spark-1.3-contributor-free",
+    "opencode/ling-3.0-flash-fin-free",
+    "opencode-go/omen-alpha",
+    "opencode-go/muse-spark-1.3-contributor"
+  ],
+  "enableInstallTelemetry": false,
+  "subagents": {
+    "agentOverrides": {
+      "oracle": {
+        "disabled": true
+      },
+      "delegate": {
+        "disabled": true
+      },
+      "codex-exec": {
+        "disabled": true
+      },
+      "codex-exec-writer": {
+        "disabled": true
+      },
+      "claude-code": {
+        "disabled": true
+      },
+      "claude-code-writer": {
+        "disabled": true
+      },
+      "cursor-agent": {
+        "disabled": true
+      },
+      "cursor-agent-writer": {
+        "disabled": true
+      },
+      "scout": {
+        "model": "opencode-go/deepseek-v4-flash"
+      },
+      "researcher": {
+        "model": "opencode-go/muse-spark-1.3-contributor"
+      },
+      "worker": {
+        "model": "opencode-go/qwen3.8-flash"
+      },
+      "reviewer": {
+        "model": "opencode-go/qwen3.8-flash"
+      }
+    }
+  },
+  "treeFilterMode": "default",
+  "fullscreenScrollbar": "auto",
+  "fullscreenExitOutput": "transcript",
+  "fullscreenCopyOnSelect": true,
+  "hideThinkingBlock": true
+}

@@ -1,0 +1,4 @@
+mdlive.json
+*.bak
+node_modules_real/
+.DS_Store

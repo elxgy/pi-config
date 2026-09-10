@@ -1,0 +1,83 @@
+#!/usr/bin/env bash
+# Install pi + this repo's configuration into ~/.pi/agent (idempotent).
+# Usage: curl -fsSL https://raw.githubusercontent.com/elxgy/pi-config/main/install.sh | bash
+set -euo pipefail
+
+REPO_URL="${PI_CONFIG_REPO:-https://github.com/elxgy/pi-config}"
+AGENT_DIR="${PI_CODING_AGENT_DIR:-$HOME/.pi/agent}"
+
+log() { printf '\033[1;36m[pi-config]\033[0m %s\n' "$*"; }
+
+# 1. pi itself
+need_node() {
+  node -e 'process.exit(process.versions.node.split(".")[0] >= 22 ? 0 : 1)' 2>/dev/null
+}
+if ! command -v pi >/dev/null 2>&1; then
+  if ! command -v npm >/dev/null 2>&1 || ! need_node; then
+    log "Node.js >= 22 with npm is required (found: $(node -v 2>/dev/null || echo none))."
+    exit 1
+  fi
+  log "Installing pi..."
+  npm install -g --ignore-scripts @earendil-works/pi-coding-agent
+  hash -r 2>/dev/null || true
+  PATH="$(npm prefix -g)/bin:$PATH"
+else
+  log "pi found: $(command -v pi)"
+fi
+
+# 2. clone the config repo to a temp dir
+TMP="$(mktemp -d)"
+trap 'rm -rf "$TMP"' EXIT
+log "Cloning config..."
+git clone --depth 1 "$REPO_URL" "$TMP/repo"
+
+# 3. drop files into the agent dir (never touching auth.json)
+mkdir -p "$AGENT_DIR"
+log "Installing settings, AGENTS.md, theme, extension, skills, zentui config..."
+cp "$TMP/repo/agent/settings.json" "$AGENT_DIR/settings.json"
+cp "$TMP/repo/agent/AGENTS.md" "$AGENT_DIR/AGENTS.md"
+cp "$TMP/repo/agent/zentui.json" "$AGENT_DIR/zentui.json"
+mkdir -p "$AGENT_DIR/themes"
+cp "$TMP/repo/agent/themes/pengus.json" "$AGENT_DIR/themes/pengus.json"
+mkdir -p "$AGENT_DIR/extensions"
+cp "$TMP/repo/agent/extensions/mdlive.ts" "$AGENT_DIR/extensions/mdlive.ts"
+mkdir -p "$AGENT_DIR/skills"
+rm -rf "$AGENT_DIR/skills"/*
+cp -R "$TMP/repo/agent/skills"/. "$AGENT_DIR/skills/"
+
+# 4. global MCP config (pi-mcp-adapter: context7, no status icon)
+if [ -f "$HOME/.config/mcp/mcp.json" ]; then
+  cp "$HOME/.config/mcp/mcp.json" "$HOME/.config/mcp/mcp.json.bak.$(date +%s)"
+  log "Backed up existing ~/.config/mcp/mcp.json"
+fi
+mkdir -p "$HOME/.config/mcp"
+cp "$TMP/repo/config/mcp.json" "$HOME/.config/mcp/mcp.json"
+
+# 5. packages (same list the repo's settings.json expects)
+log "Installing pi packages (takes a minute)..."
+while IFS= read -r pkg; do
+  [ -z "$pkg" ] && continue
+  pi install "$pkg" || log "WARN: $pkg failed — install it manually later"
+done < <(node -e '
+  const fs=require("fs");
+  const p=process.argv[1];
+  const j=JSON.parse(fs.readFileSync(p,"utf8"));
+  (j.packages||[]).forEach(x=>console.log(typeof x==="string"?x:x.source));
+' "$AGENT_DIR/settings.json")
+
+# 5. mdlive.ts imports typebox; resolve it after packages so the shared
+#    ~/.pi/agent/npm copy exists, falling back to a local install.
+mkdir -p "$AGENT_DIR/extensions/node_modules"
+if [ -d "$AGENT_DIR/npm/node_modules/typebox" ]; then
+  ln -sfn "$AGENT_DIR/npm/node_modules/typebox" "$AGENT_DIR/extensions/node_modules/typebox"
+elif [ ! -e "$AGENT_DIR/extensions/node_modules/typebox" ]; then
+  log "Installing typebox for the mdlive extension..."
+  (cd "$AGENT_DIR/extensions" && npm install --no-save typebox >/dev/null)
+fi
+
+log "Done."
+echo
+echo "Next steps:"
+echo "  1) provider auth is NOT stored here — run:  pi   →   /login   (per provider)"
+echo "  2) pick your default model:                 /model (Ctrl+S saves it)"
+echo "  3) verify:                                  pi list   (packages) / /settings"
