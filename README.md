@@ -25,6 +25,9 @@ Requirements: Linux/macOS, Node.js ≥ 22 with npm, `git`.
 | `~/.pi/agent/zentui.json` | pi-zentui appearance config |
 | `~/.pi/agent/themes/pengus.json` | custom theme |
 | `~/.pi/agent/extensions/mdlive.ts` | live Markdown mirror of agent output (auto-links in `.learn/` folders) |
+| `~/.pi/agent/extensions/vault.ts` | `/vault` knowledge-vault working set: link a vault, create typed "spaces", inject the space's schema + rules per turn |
+| `~/.pi/agent/vault/profiles/*.md` | declarative space profiles (`project`, `study`) — add a domain by writing markdown, no code |
+| `~/.pi/agent/extensions/pi-tool-display/config.json` | disables pi-tool-display's tool overrides, keeping `read`/`grep`/`find`/`ls`/`bash`/`edit`/`write` as builtins so subagents keep their file tools (loses the compact tables) |
 | `~/.pi/agent/skills/*` | teach / probe / learn-profile / learn-verify / learn-visual (one-to-one tutoring skills) |
 | `~/.config/mcp/mcp.json` | context7 MCP server (no status icon) |
 | pi packages | `pi-web-access`, `pi-subagents`, `pi-lens`, `pi-simplify`, `pi-mcp-adapter`, `pi-tool-display`, `pi-zentui`, `rpiv-todo`, `rpiv-ask-user-question` |
@@ -48,6 +51,9 @@ agent/          # dropped into ~/.pi/agent/
   settings.json  AGENTS.md  zentui.json
   themes/pengus.json
   extensions/mdlive.ts
+  extensions/vault.ts
+  extensions/pi-tool-display/config.json
+  vault/profiles/{project,study}.md
   skills/{teach,probe,learn-*}
 config/mcp.json # → ~/.config/mcp/mcp.json
 install.sh

@@ -41,6 +41,12 @@ mkdir -p "$AGENT_DIR/themes"
 cp "$TMP/repo/agent/themes/pengus.json" "$AGENT_DIR/themes/pengus.json"
 mkdir -p "$AGENT_DIR/extensions"
 cp "$TMP/repo/agent/extensions/mdlive.ts" "$AGENT_DIR/extensions/mdlive.ts"
+cp "$TMP/repo/agent/extensions/vault.ts" "$AGENT_DIR/extensions/vault.ts"
+mkdir -p "$AGENT_DIR/vault/profiles"
+rm -rf "$AGENT_DIR/vault/profiles"/*
+cp "$TMP/repo/agent/vault/profiles"/*.md "$AGENT_DIR/vault/profiles/"
+mkdir -p "$AGENT_DIR/extensions/pi-tool-display"
+cp "$TMP/repo/agent/extensions/pi-tool-display/config.json" "$AGENT_DIR/extensions/pi-tool-display/config.json"
 mkdir -p "$AGENT_DIR/skills"
 rm -rf "$AGENT_DIR/skills"/*
 cp -R "$TMP/repo/agent/skills"/. "$AGENT_DIR/skills/"
@@ -65,13 +71,13 @@ done < <(node -e '
   (j.packages||[]).forEach(x=>console.log(typeof x==="string"?x:x.source));
 ' "$AGENT_DIR/settings.json")
 
-# 5. mdlive.ts imports typebox; resolve it after packages so the shared
-#    ~/.pi/agent/npm copy exists, falling back to a local install.
+# 5. mdlive.ts and vault.ts import typebox; resolve it after packages so the
+#    shared ~/.pi/agent/npm copy exists, falling back to a local install.
 mkdir -p "$AGENT_DIR/extensions/node_modules"
 if [ -d "$AGENT_DIR/npm/node_modules/typebox" ]; then
   ln -sfn "$AGENT_DIR/npm/node_modules/typebox" "$AGENT_DIR/extensions/node_modules/typebox"
 elif [ ! -e "$AGENT_DIR/extensions/node_modules/typebox" ]; then
-  log "Installing typebox for the mdlive extension..."
+  log "Installing typebox for the mdlive/vault extensions..."
   (cd "$AGENT_DIR/extensions" && npm install --no-save typebox >/dev/null)
 fi
 
