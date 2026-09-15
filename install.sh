@@ -32,6 +32,12 @@ log "Cloning config..."
 git clone --depth 1 "$REPO_URL" "$TMP/repo"
 
 # 3. drop files into the agent dir (never touching auth.json)
+# settings.json is overwritten from the repo, but /model persists model choice
+# into it — back it up so a reinstall never silently loses runtime choices.
+if [ -f "$AGENT_DIR/settings.json" ]; then
+  cp "$AGENT_DIR/settings.json" "$AGENT_DIR/settings.json.bak.$(date +%s)"
+  log "Backed up existing settings.json"
+fi
 mkdir -p "$AGENT_DIR"
 log "Installing settings, AGENTS.md, theme, extension, skills, zentui config..."
 cp "$TMP/repo/agent/settings.json" "$AGENT_DIR/settings.json"
@@ -42,6 +48,9 @@ cp "$TMP/repo/agent/themes/pengus.json" "$AGENT_DIR/themes/pengus.json"
 mkdir -p "$AGENT_DIR/extensions"
 cp "$TMP/repo/agent/extensions/mdlive.ts" "$AGENT_DIR/extensions/mdlive.ts"
 cp "$TMP/repo/agent/extensions/vault.ts" "$AGENT_DIR/extensions/vault.ts"
+# pi loads every *.ts AND *.js in extensions/ — a stale compiled copy next to
+# the source makes the loader register each tool twice ("Tool ... conflicts").
+rm -f "$AGENT_DIR/extensions"/*.js
 mkdir -p "$AGENT_DIR/vault/profiles"
 rm -rf "$AGENT_DIR/vault/profiles"/*
 cp "$TMP/repo/agent/vault/profiles"/*.md "$AGENT_DIR/vault/profiles/"
@@ -71,7 +80,7 @@ done < <(node -e '
   (j.packages||[]).forEach(x=>console.log(typeof x==="string"?x:x.source));
 ' "$AGENT_DIR/settings.json")
 
-# 5. mdlive.ts and vault.ts import typebox; resolve it after packages so the
+# 5b. mdlive.ts and vault.ts import typebox; resolve it after packages so the
 #    shared ~/.pi/agent/npm copy exists, falling back to a local install.
 mkdir -p "$AGENT_DIR/extensions/node_modules"
 if [ -d "$AGENT_DIR/npm/node_modules/typebox" ]; then

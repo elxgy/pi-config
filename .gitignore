@@ -2,3 +2,7 @@ mdlive.json
 *.bak
 node_modules_real/
 .DS_Store
+
+# vault extension runtime state (never user content)
+vault.json
+vault-mirror.json

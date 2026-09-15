@@ -20,6 +20,10 @@ const STATE_FILE = join(
 );
 const GUARD =
   "%% mdlive: auto-generated mirror — do not edit; your changes will be overwritten. %%";
+// vault.ts stamps its mirrors with its own guard. A file it owns is not ours
+// to write; ownership is arbitrated purely from file content, so neither
+// extension ever reads the other's state.
+const VAULT_GUARD_PREFIX = "%% vault:";
 const BLOCK_DEBOUNCE_MS = 800;
 
 // ---------------------------------------------------------------- state
@@ -147,7 +151,11 @@ function resolveLink(
 }
 
 function dateSlug(): string {
-  return new Date().toISOString().slice(0, 10);
+  // Local calendar day, not UTC — consistent with the vault extension's logs,
+  // and a mirror named by a foreign clock files evening work under the wrong day.
+  const d = new Date();
+  const pad = (n: number) => String(n).padStart(2, "0");
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
 }
 
 function nameSlug(name: string): string {
@@ -239,7 +247,12 @@ function splitQuizBody(body: string): {
 // Render the Q=A pairs (plus notes) so study answers survive in the doc.
 function quizBlock(text: string): string | undefined {
   const trimmed = text.trim();
-  if (!trimmed.startsWith(QUIZ_PREFIX)) return undefined;
+  if (trimmed === "") return undefined;
+  // Degrade to a quoted block when the harness wording changes — answers are
+  // never silently dropped.
+  if (!trimmed.startsWith(QUIZ_PREFIX)) {
+    return `> [!question]- Quiz answers\n${quote(trimmed)}`;
+  }
   let body = trimmed.slice(QUIZ_PREFIX.length).trim();
   if (body.endsWith(QUIZ_SUFFIX))
     body = body.slice(0, -QUIZ_SUFFIX.length).trim();
@@ -395,6 +408,18 @@ function writeOut(file: string, markdown: string): void {
   atomicWrite(file, markdown);
 }
 
+// A vault-owned mirror belongs to the vault extension; back off entirely.
+// The guard sits after the frontmatter, so scan the file head, not the start.
+function vaultOwned(file: string): boolean {
+  try {
+    return readFileSync(file, "utf8")
+      .slice(0, 600)
+      .includes(VAULT_GUARD_PREFIX);
+  } catch {
+    return false;
+  }
+}
+
 // ---------------------------------------------------------------- render loop
 
 type SessionLike = {
@@ -441,6 +466,11 @@ function doRender(): void {
       return;
     }
     const raw = sm.getBranch();
+    // A vault-owned mirror belongs to the vault extension; back off entirely.
+    if (vaultOwned(link.file)) {
+      saveState(state);
+      return;
+    }
     // SAFETY: session entries are plain JSONL-derived objects; BranchEntry keeps
     // every field optional/unknown, so any entry shape narrows safely at use sites.
     const all: BranchEntry[] = Array.isArray(raw) ? (raw as BranchEntry[]) : [];
@@ -516,6 +546,8 @@ function writeBlock(
     saveState(state);
     return undefined;
   }
+  // A vault-owned mirror is not ours to write into.
+  if (vaultOwned(link.file)) return undefined;
   const doc = seedDoc(
     state,
     link.file,
@@ -552,6 +584,16 @@ function beginLink(
 function clearLink(state: MdliveState, sessionId: string, cwd: string): void {
   delete state.links[sessionId];
   delete state.dirs[cwd];
+}
+
+// Drop segment state for an unlinked file so a deleted mirror cannot be
+// resurrected from stale state on the next render. Call after clearLink.
+function pruneDoc(state: MdliveState, file: string | undefined): void {
+  if (!file) return;
+  const stillUsed =
+    Object.values(state.links).includes(file) ||
+    Object.values(state.dirs).includes(file);
+  if (!stillUsed) delete state.docs[file];
 }
 
 // ---------------------------------------------------------------- extension
@@ -641,6 +683,11 @@ export default function mdlive(pi: ExtensionAPI) {
           const file = isAbsolute(params.path)
             ? params.path
             : resolve(cwd, params.path);
+          if (vaultOwned(file)) {
+            return done(
+              `mdlive: ${file} is a vault-owned mirror — the vault extension mirrors that space. Pick another file or use the vault.`,
+            );
+          }
           const state = loadState();
           beginLink(state, sessionId, cwd, file, sm.getLeafId());
           saveState(state);
@@ -654,7 +701,9 @@ export default function mdlive(pi: ExtensionAPI) {
         if (params.action === "unlink") {
           flushRender();
           const state = loadState();
+          const linkedFile = state.links[sessionId];
           clearLink(state, sessionId, cwd);
+          pruneDoc(state, linkedFile);
           saveState(state);
           lastWrittenFile = "";
           lastWrittenHash = "";
@@ -671,7 +720,7 @@ export default function mdlive(pi: ExtensionAPI) {
           return done(
             file
               ? `mdlive block written to ${file}`
-              : "mdlive: not linked — nothing written. Use link first.",
+              : "mdlive: nothing written — not linked, or the target is a vault-owned mirror.",
           );
         }
         const current = resolveLink(
@@ -710,6 +759,13 @@ export default function mdlive(pi: ExtensionAPI) {
         const file = isAbsolute(rest.join(" "))
           ? rest.join(" ")
           : resolve(cwd, rest.join(" "));
+        if (vaultOwned(file)) {
+          notify(
+            `mdlive: ${file} is a vault-owned mirror — the vault extension mirrors that space. Pick another file or use the vault.`,
+            "error",
+          );
+          return;
+        }
         try {
           const state = loadState();
           beginLink(state, sm.getSessionId(), cwd, file, sm.getLeafId());
@@ -730,7 +786,9 @@ export default function mdlive(pi: ExtensionAPI) {
       if (sub === "unlink" || sub === "off" || sub === "stop") {
         flushRender();
         const state = loadState();
+        const linkedFile = state.links[sm.getSessionId()];
         clearLink(state, sm.getSessionId(), cwd);
+        pruneDoc(state, linkedFile);
         saveState(state);
         lastWrittenFile = "";
         lastWrittenHash = "";
@@ -762,7 +820,7 @@ export default function mdlive(pi: ExtensionAPI) {
         notify(
           file
             ? `mdlive block written to ${file}`
-            : "mdlive: not linked — use /mdlive link first.",
+            : "mdlive: nothing written — not linked, or the target is a vault-owned mirror.",
           file ? "info" : "warning",
         );
         return;

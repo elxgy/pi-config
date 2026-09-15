@@ -45,6 +45,17 @@ const STATE_FILE = join(agentDir(), "vault.json");
 const PROFILE_DIR = join(agentDir(), "vault", "profiles");
 const STATUS_KEY = "vault";
 
+// Session mirroring lives in its own state file: vault.json stays pointers-only
+// ("never a copy of vault content"), and mirror segment bodies are content.
+const MIRROR_STATE_FILE = join(agentDir(), "vault-mirror.json");
+const MIRROR_GUARD =
+  "%% vault: auto-generated mirror — do not edit; your changes will be overwritten. %%";
+// mdlive stamps its mirrors with a guard of its own. A file it owns is not
+// ours to write. Ownership is arbitrated purely from file content — neither
+// extension ever reads the other's state.
+const MDLIVE_GUARD_PREFIX = "%% mdlive:";
+const MIRROR_DEBOUNCE_MS = 800;
+
 function agentDir(): string {
   return process.env.PI_CODING_AGENT_DIR ?? join(homedir(), ".pi", "agent");
 }
@@ -551,44 +562,38 @@ function stubNote(space: string, item: Item): string {
 
 type AppendResult = { ok: true; file: string } | { ok: false; error: string };
 
-// Space-relative posix path, for note type + heading on new files.
-function spaceRelative(
-  root: string,
-  spaceName: string | undefined,
-  file: string,
-): string {
-  const base = spaceName ? spaceDir(root, spaceName) : root;
-  const rel = relative(base, file);
-  if (!rel.startsWith("..")) return rel.split(sep).join("/");
-  return relative(root, file).split(sep).join("/");
-}
-
 function appendBlock(
   root: string,
-  spaceName: string | undefined,
+  spaceName: string,
   target: string,
   text: string,
 ): AppendResult {
   try {
     const file = resolveVaultPath(root, spaceName, target);
-    const prior = readFileOr(file);
+    const space = readSpace(root, spaceName);
+    if (!space) return { ok: false, error: `no space "${spaceName}"` };
+    const rel = relative(space.dir, file);
+    if (rel.startsWith("..") || isAbsolute(rel)) {
+      return {
+        ok: false,
+        error: `"${relative(root, file).split(sep).join("/")}" is outside space "${spaceName}" (${space.dir}). Cross-space writes are refused — use that space's cwd or name.`,
+      };
+    }
     const body = text.trim();
     if (body === "") return { ok: false, error: "append needs non-empty text" };
+    const prior = readFileOr(file);
     if (prior === undefined) {
-      const rel = spaceRelative(root, spaceName, file);
+      const relPosix = rel.split(sep).join("/");
       // A brand-new note hits the same approved-layout gate that write/edit hit
       // in tool_call — otherwise this tool is the bypass around it.
-      if (spaceName) {
-        const space = readSpace(root, spaceName);
-        if (space && !newNoteAllowed(space, rel)) {
-          return {
-            ok: false,
-            error: `"${rel}" is not in the approved layout of space "${spaceName}". Ask the user to approve it, record it with the vault tool's add-path action, then retry. Approved folders: ${approvedFolders(space)}.`,
-          };
-        }
+      if (!newNoteAllowed(space, relPosix)) {
+        return {
+          ok: false,
+          error: `"${relPosix}" is not in the approved layout of space "${spaceName}". Ask the user to approve it, record it with the vault tool's add-path action, then retry. Approved folders: ${approvedFolders(space)}.`,
+        };
       }
-      const head = rel.endsWith(".md")
-        ? `---\ntype: ${inferType(rel)}\nspace: ${JSON.stringify(spaceName ?? "")}\nstatus: active\ncreated: "${dateSlug()}"\n---\n\n# ${titleCase(rel)}\n\n`
+      const head = relPosix.endsWith(".md")
+        ? `---\ntype: ${inferType(relPosix)}\nspace: ${JSON.stringify(spaceName)}\nstatus: draft\ncreated: "${dateSlug()}"\n---\n\n# ${titleCase(relPosix)}\n\n`
         : "";
       atomicWrite(file, `${head}${body}\n`);
       return { ok: true, file };
@@ -648,6 +653,7 @@ function vaultRules(space: Space): string {
     "- Inside an approved folder you may create any note freely; new top-level notes and new folders need that approval step.",
     "- Logs are appended dated blocks; they never restate the roadmap or plan.",
     "- Prefer linking `[[like this]]` over duplicating content. One note, one responsibility.",
+    "- While this space declares `.learn/`, the session is mirrored by the vault itself to `.learn/sessions/<today>-<session name>.live.md` — the vault owns the mirror and the lesson state; never write lesson artifacts to a repo-local `.learn/`. Lesson-skill paths starting with `.learn/` resolve to `<space>/.learn/`.",
   ].join("\n");
 }
 
@@ -676,24 +682,51 @@ function stableBlock(root: string, space: Space): string {
     .trim();
 }
 
-// The volatile half: which approved paths actually exist. Sent as a session
-// message only when it changes, instead of churning the system prompt each turn.
-function liveStatus(space: Space): string {
+// The volatile half: which approved paths actually exist, plus stray files the
+// layout never approved, plus the live mirror path. Sent as a session message
+// only when it changes, instead of churning the system prompt each turn.
+function strayFiles(space: Space): string[] {
+  let entries: string[] = [];
+  try {
+    entries = readdirSync(space.dir);
+  } catch {
+    return [];
+  }
+  const known = new Set(space.layout.map((i) => i.path));
+  const out: string[] = [];
+  for (const e of entries) {
+    if (e === "index.md" || e.startsWith(".")) continue;
+    if (known.has(e) || known.has(`${e}/`)) continue;
+    out.push(e);
+  }
+  return out.sort();
+}
+
+function liveStatus(space: Space, mirrorPath?: string): string {
   const missing = space.layout.filter((i) => !i.done).map((i) => i.path);
   const present = space.layout.length - missing.length;
+  const stray = strayFiles(space);
   return [
     `Vault "${space.name}": ${present}/${space.layout.length} approved paths exist.`,
     missing.length
       ? `Not created yet: ${missing.join(", ")}`
       : "Every approved path exists.",
-  ].join("\n");
+    stray.length
+      ? `Stray (in the space but not in the layout): ${stray.join(", ")} — ask the user whether to add them via add-path or remove them.`
+      : "",
+    mirrorPath ? `Session mirror: ${mirrorPath}` : "",
+  ]
+    .filter(Boolean)
+    .join("\n");
 }
 
-function liveSignature(space: Space): string {
+function liveSignature(space: Space, mirrorPath?: string): string {
   return [
     space.dir,
     space.layout.map((i) => `${i.done ? "x" : "-"}:${i.path}`).join("|"),
     space.status,
+    mirrorPath ?? "",
+    strayFiles(space).join(","),
   ].join("#");
 }
 
@@ -720,12 +753,397 @@ function formatStatus(root: string, cwd: string): string {
     return lines.join("\n");
   }
   const missing = space.layout.filter((i) => !i.done);
+  const stray = strayFiles(space);
   lines.push(
     `Bound here: ${bound} (kind ${space.kind}, status ${space.status})`,
     `Layout: ${space.layout.length - missing.length}/${space.layout.length} present${missing.length ? ` — missing: ${missing.map((i) => i.path).join(", ")}` : ""}`,
+    ...(stray.length ? [`Stray (not in layout): ${stray.join(", ")}`] : []),
     `Record: ${space.file}`,
   );
   return lines.join("\n");
+}
+
+// ---------------------------------------------------------------- mirror
+// A mini mirror: mdlive's stable machinery under vault's contract. When the
+// bound space declares .learn/ in its layout, every session is mirrored to
+// <space>/.learn/sessions/<date>-<name>.live.md — triggered by the binding,
+// never by mdlive, and with its own state file. mdlive stays untouched for
+// its own users; using one never bothers the other.
+
+type SessionLike = {
+  getBranch: () => unknown;
+  getSessionName: () => string | undefined;
+  getSessionId: () => string;
+  getCwd: () => string;
+};
+
+type MirrorDoc = {
+  title: string;
+  model: string;
+  order: string[];
+  bodies: Record<string, string>;
+};
+
+type MirrorState = {
+  docs: Record<string, MirrorDoc>;
+};
+
+function loadMirrorState(): MirrorState {
+  try {
+    const parsed = JSON.parse(readFileSync(MIRROR_STATE_FILE, "utf8")) as {
+      docs?: unknown;
+    };
+    const docs: Record<string, MirrorDoc> = {};
+    if (typeof parsed.docs === "object" && parsed.docs !== null) {
+      for (const [file, raw] of Object.entries(
+        parsed.docs as Record<string, unknown>,
+      )) {
+        if (typeof raw !== "object" || raw === null) continue;
+        const d = raw as Partial<MirrorDoc>;
+        if (
+          !Array.isArray(d.order) ||
+          typeof d.bodies !== "object" ||
+          d.bodies === null
+        )
+          continue;
+        docs[file] = {
+          title: typeof d.title === "string" ? d.title : "pi session",
+          model: typeof d.model === "string" ? d.model : "",
+          order: d.order.filter((x): x is string => typeof x === "string"),
+          bodies: d.bodies as Record<string, string>,
+        };
+      }
+    }
+    return { docs };
+  } catch {
+    return { docs: {} };
+  }
+}
+
+function saveMirrorState(state: MirrorState): void {
+  mkdirSync(dirname(MIRROR_STATE_FILE), { recursive: true });
+  writeFileSync(MIRROR_STATE_FILE, JSON.stringify(state, null, 2), "utf8");
+}
+
+// ---------------------------------------------------------------- transcript
+
+type BranchEntry = {
+  id?: unknown;
+  type?: unknown;
+  message?: {
+    role?: unknown;
+    content?: unknown;
+    provider?: unknown;
+    model?: unknown;
+    toolName?: unknown;
+  };
+  summary?: unknown;
+};
+
+// Some models leak reasoning as plain text (<think>...</think>). Strip it:
+// the mirror holds the lesson, never the deliberation.
+function stripThinking(text: string): string {
+  return text
+    .replace(/<think>[\s\S]*?(<\/think>|$)/gi, "")
+    .replace(/<\/?think>/gi, "")
+    .replace(/\n{3,}/g, "\n\n")
+    .trim();
+}
+
+function textOf(content: unknown): string {
+  if (typeof content === "string") return stripThinking(content.trimEnd());
+  if (!Array.isArray(content)) return "";
+  const parts: string[] = [];
+  for (const block of content) {
+    if (typeof block !== "object" || block === null) continue;
+    const b = block as { type?: unknown; text?: unknown };
+    if (
+      b.type === "text" &&
+      typeof b.text === "string" &&
+      b.text.trim() !== ""
+    ) {
+      const clean = stripThinking(b.text.trimEnd());
+      if (clean !== "") parts.push(clean);
+    }
+  }
+  return parts.join("\n\n");
+}
+
+function quote(text: string): string {
+  return text
+    .split("\n")
+    .map((line) => (line.trim() === "" ? ">" : `> ${line}`))
+    .join("\n");
+}
+
+const QUIZ_PREFIX = "User has answered your questions:";
+const QUIZ_SUFFIX = "You can now continue with the user's answers in mind.";
+
+function splitQuizBody(body: string): {
+  pairs: Array<[string, string]>;
+  notes: string[];
+} {
+  const pairs: Array<[string, string]> = [];
+  const pairRe = /"([^"]+)"="([^"]*)"/g;
+  const stripped = body.replace(pairRe, (_m, q: string, a: string) => {
+    pairs.push([q, a]);
+    return "\u0000";
+  });
+  const notes = stripped
+    .split("\u0000")
+    .map((s) =>
+      s
+        .trim()
+        .replace(/^\.+\s*|\s*\.+$/g, "")
+        .trim(),
+    )
+    .filter((s) => s.length > 0 && !/^selected preview:/i.test(s));
+  return { pairs, notes };
+}
+
+// Quiz answers arrive as ask_user_question tool results, not chat text.
+// Render the Q=A pairs (plus notes) so study answers survive in the doc.
+// Degrades to a quoted block when the harness wording changes — answers are
+// never silently dropped.
+function quizBlock(text: string): string | undefined {
+  const trimmed = text.trim();
+  if (trimmed === "") return undefined;
+  if (!trimmed.startsWith(QUIZ_PREFIX)) {
+    return `> [!question]- Quiz answers\n${quote(trimmed)}`;
+  }
+  let body = trimmed.slice(QUIZ_PREFIX.length).trim();
+  if (body.endsWith(QUIZ_SUFFIX))
+    body = body.slice(0, -QUIZ_SUFFIX.length).trim();
+  if (body.length === 0) return undefined;
+  const { pairs, notes } = splitQuizBody(body);
+  const quoted: string[] =
+    pairs.length === 0
+      ? [quote(body)]
+      : [
+          ...pairs.map(([q, a]) => quote(`**${q}**\n\n${a}`)),
+          ...notes.map((n) => quote(`_${n}_`)),
+        ];
+  return `> [!question]- Quiz answers\n${quoted.join("\n>\n")}`;
+}
+
+function renderBody(branch: BranchEntry[]): { body: string; model: string } {
+  const sections: string[] = [];
+  let model = "";
+  for (const entry of branch) {
+    if (typeof entry !== "object" || entry === null) continue;
+    if (
+      (entry.type === "compaction" || entry.type === "branch_summary") &&
+      typeof entry.summary === "string" &&
+      entry.summary.trim() !== ""
+    ) {
+      const label =
+        entry.type === "compaction"
+          ? "Earlier context (auto-summary)"
+          : "Earlier context (branch summary)";
+      sections.push(
+        `> [!abstract]- ${label}\n${quote(entry.summary.trimEnd())}`,
+      );
+      continue;
+    }
+    if (entry.type !== "message") continue;
+    const msg = entry.message;
+    if (!msg || typeof msg !== "object") continue;
+    if (msg.role === "toolResult" && msg.toolName === "ask_user_question") {
+      const block = quizBlock(textOf(msg.content));
+      if (block) sections.push(block);
+      continue;
+    }
+    if (msg.role !== "assistant") continue;
+    if (typeof msg.provider === "string" && typeof msg.model === "string") {
+      model = `${msg.provider}/${msg.model}`;
+    }
+    const text = textOf(msg.content);
+    if (!text) continue;
+    sections.push(text);
+  }
+  return { body: sections.join("\n\n---\n\n"), model };
+}
+
+// ---------------------------------------------------------------- mirror files
+
+// Own frontmatter parser: strips our guard and title heading, unlike the
+// generic one used for space records.
+function parseMirrorFile(
+  content: string,
+): { fields: Fields; body: string } | undefined {
+  const m = /^---\n([\s\S]*?)\n---\n+/.exec(content);
+  if (!m) return undefined;
+  const fields: Fields = {};
+  for (const line of m[1].split("\n")) {
+    const f = /^([\w-]+):\s*(.*)$/.exec(line);
+    if (!f) continue;
+    fields[f[1]] = f[2].replace(/^"(.*)"$/, "$1");
+  }
+  let body = content.slice(m[0].length);
+  if (body.startsWith(MIRROR_GUARD))
+    body = body.slice(MIRROR_GUARD.length).replace(/^\n+/, "");
+  const h = /^# [^\n]*\n+/.exec(body);
+  if (h) body = body.slice(h[0].length);
+  return { fields, body: body.trim() };
+}
+
+// The mirror path is a property of the space + session, not a user link.
+function mirrorTarget(
+  root: string,
+  spaceName: string,
+  sessionName: string,
+): string | undefined {
+  const space = readSpace(root, spaceName);
+  if (!space?.layout.some((i) => i.path === ".learn/")) return undefined;
+  return join(
+    space.dir,
+    ".learn",
+    "sessions",
+    `${dateSlug()}-${nameSlug(sessionName)}.live.md`,
+  );
+}
+
+function freshMirrorDoc(title: string): MirrorDoc {
+  return { title, model: "", order: [], bodies: {} };
+}
+
+// Adopt prior sessions' content from the file itself when this session first
+// touches it, so consecutive sessions append instead of clobbering.
+function seedMirrorDoc(
+  state: MirrorState,
+  file: string,
+  title: string,
+  currentSid: string,
+): MirrorDoc {
+  const existing = state.docs[file];
+  if (existing) return existing;
+  const doc = freshMirrorDoc(title);
+  if (existsSync(file)) {
+    try {
+      const parsed = parseMirrorFile(readFileSync(file, "utf8"));
+      const prior = parsed?.fields.session;
+      if (parsed && parsed.body && prior && prior !== currentSid) {
+        doc.title = parsed.fields.title || title;
+        doc.model = parsed.fields.model || "";
+        doc.order.push(prior);
+        doc.bodies[prior] = parsed.body;
+      }
+    } catch {
+      // unreadable: start fresh
+    }
+  }
+  state.docs[file] = doc;
+  return doc;
+}
+
+function assembleMirror(
+  doc: MirrorDoc,
+  sessionId: string,
+  spaceName: string,
+  title: string,
+): string {
+  const body = doc.order
+    .map((id) => doc.bodies[id])
+    .filter(Boolean)
+    .join("\n\n---\n\n");
+  const fm = [
+    "---",
+    `title: ${JSON.stringify(doc.title || title)}`,
+    `session: ${JSON.stringify(sessionId)}`,
+    `space: ${JSON.stringify(spaceName)}`,
+    `updated: ${new Date().toISOString()}`,
+    `model: ${JSON.stringify(doc.model)}`,
+    "---",
+  ].join("\n");
+  return `${fm}\n\n${MIRROR_GUARD}\n\n# ${doc.title || title}\n\n${body}\n`;
+}
+
+function ensureBackup(file: string): void {
+  if (!existsSync(file)) return;
+  try {
+    const current = readFileSync(file, "utf8");
+    if (!current.startsWith("---\ntitle:") && !existsSync(`${file}.bak`)) {
+      writeFileSync(`${file}.bak`, current, "utf8");
+    }
+  } catch {
+    // best-effort
+  }
+}
+
+let mirrorLastFile = "";
+let mirrorLastHash = "";
+let mirrorLastAt = 0;
+let mirrorTimer: ReturnType<typeof setTimeout> | undefined;
+let mirrorCtx: { sessionManager: SessionLike } | undefined;
+
+function renderMirror(ctx: { sessionManager: SessionLike }): void {
+  mirrorCtx = ctx;
+  if (mirrorTimer) return; // scheduled run picks up latestCtx
+  const wait = Math.max(0, MIRROR_DEBOUNCE_MS - (Date.now() - mirrorLastAt));
+  if (wait === 0) {
+    doMirrorRender();
+    return;
+  }
+  mirrorTimer = setTimeout(() => {
+    mirrorTimer = undefined;
+    doMirrorRender();
+  }, wait);
+}
+
+function doMirrorRender(): void {
+  const ctx = mirrorCtx;
+  mirrorCtx = undefined;
+  if (!ctx) return;
+  try {
+    const root = linkedRoot();
+    if (!root) return;
+    const sm = ctx.sessionManager;
+    const spaceName = boundSpace(sm.getCwd());
+    if (!spaceName) return;
+    const title = sm.getSessionName() ?? "pi session";
+    const file = mirrorTarget(root, spaceName, title);
+    if (!file) return;
+    // A mdlive-owned mirror is not ours to write.
+    if (mirrorOwnedElsewhere(file)) return;
+    const raw = sm.getBranch();
+    // SAFETY: session entries are plain JSONL-derived objects; BranchEntry keeps
+    // every field optional/unknown, so any entry shape narrows safely at use sites.
+    const all: BranchEntry[] = Array.isArray(raw) ? (raw as BranchEntry[]) : [];
+    const { body, model } = renderBody(all);
+    const state = loadMirrorState();
+    const sid = sm.getSessionId();
+    const doc = seedMirrorDoc(state, file, title, sid);
+    if (!doc.order.includes(sid)) doc.order.push(sid);
+    doc.bodies[sid] = body;
+    if (model) doc.model = model;
+    saveMirrorState(state);
+    writeMirrorOut(file, assembleMirror(doc, sid, spaceName, title));
+  } catch {
+    // Never break the session over mirroring.
+  }
+}
+
+function writeMirrorOut(file: string, markdown: string): void {
+  if (file === mirrorLastFile && markdown === mirrorLastHash) return;
+  mirrorLastFile = file;
+  mirrorLastHash = markdown;
+  mirrorLastAt = Date.now();
+  ensureBackup(file);
+  atomicWrite(file, markdown);
+}
+
+function flushMirrorRender(): void {
+  if (mirrorTimer) {
+    clearTimeout(mirrorTimer);
+    mirrorTimer = undefined;
+  }
+  doMirrorRender();
+}
+
+function mirrorOwnedElsewhere(file: string): boolean {
+  const raw = readFileOr(file);
+  // The guard sits after the frontmatter, so scan the file head, not the start.
+  return raw !== undefined && raw.slice(0, 600).includes(MDLIVE_GUARD_PREFIX);
 }
 
 // ---------------------------------------------------------------- extension
@@ -747,19 +1165,16 @@ const SUBCOMMANDS = [
 // re-sent only when the vault actually changes.
 const injectedLiveState = new Map<string, string>();
 
-// New-note gate for the approved layout. Approved folders accept any note;
-// new top-level notes and unapproved folders need add-path first.
+// New-note gate for the approved layout. Approved folders accept any note
+// beneath them; a listed file admits only itself; new top-level notes and
+// unapproved folders need add-path first.
 function newNoteAllowed(space: Space, relPath: string): boolean {
   if (space.layout.length === 0) return true;
   const norm = relPath.split(sep).join("/");
   const items = space.layout.map((i) => i.path);
   if (items.includes(norm)) return true;
-  // A new note at the space root must be listed explicitly.
   if (!norm.includes("/")) return false;
-  const parent = norm.slice(0, norm.lastIndexOf("/") + 1);
-  return items.some((p) =>
-    p.endsWith("/") ? parent.startsWith(p) : p.startsWith(parent),
-  );
+  return items.some((p) => p.endsWith("/") && norm.startsWith(p));
 }
 
 function approvedFolders(space: Space): string {
@@ -776,6 +1191,25 @@ function needsUI(ctx: ExtensionCommandContext | ExtensionContext): boolean {
 export default function vault(pi: ExtensionAPI) {
   pi.on("session_start", async (_event, ctx) => {
     updateStatus(ctx);
+    renderMirror(ctx);
+  });
+
+  // Flush the outgoing session's mirror before switching.
+  pi.on("session_before_switch", async () => {
+    flushMirrorRender();
+  });
+
+  // Rebuild the mirror on every finalized user/assistant message, so the file
+  // always reflects the active branch.
+  pi.on("message_end", async (event, ctx) => {
+    const role = (event.message as { role?: unknown } | undefined)?.role;
+    if (role !== "user" && role !== "assistant") return;
+    renderMirror(ctx);
+  });
+
+  // Rebuild at turn end too, so quiz-only turns still land promptly.
+  pi.on("turn_end", async (_event, ctx) => {
+    renderMirror(ctx);
   });
 
   // Stable schema in the system prompt (byte-identical across turns, so provider
@@ -790,14 +1224,16 @@ export default function vault(pi: ExtensionAPI) {
     if (!space) return undefined;
     const systemPrompt = `${event.systemPrompt}\n\n${stableBlock(root, space)}`;
     const sessionKey = ctx.sessionManager.getSessionId();
-    const sig = liveSignature(space);
+    const sessionName = ctx.sessionManager.getSessionName?.() ?? "pi session";
+    const mirrorPath = mirrorTarget(root, spaceName, sessionName);
+    const sig = liveSignature(space, mirrorPath);
     if (injectedLiveState.get(sessionKey) === sig) return { systemPrompt };
     injectedLiveState.set(sessionKey, sig);
     return {
       systemPrompt,
       message: {
         customType: "vault-state",
-        content: liveStatus(space),
+        content: liveStatus(space, mirrorPath),
         display: false,
       },
     };
@@ -816,7 +1252,25 @@ export default function vault(pi: ExtensionAPI) {
     const spaceName = boundSpace(ctx.sessionManager.getCwd());
     if (!spaceName) return undefined;
     const file = resolvePath(ctx.sessionManager.getCwd(), target);
-    if (!inVault(root, file)) return undefined;
+    if (!inVault(root, file)) {
+      // Lesson-skill redirect: teach/probe/learn-* write `.learn/…` relative to
+      // the session cwd. Inside a bound space that declares `.learn/`, that
+      // content belongs in the vault — block and hand back the real path.
+      const space = readSpace(root, spaceName);
+      const cwd = ctx.sessionManager.getCwd();
+      if (space?.layout.some((i) => i.path === ".learn/")) {
+        const learnDir = join(cwd, ".learn");
+        const rel = relative(learnDir, file);
+        if (rel !== "" && !rel.startsWith("..") && !isAbsolute(rel)) {
+          const vaultRel = relative(space.dir, join(space.dir, ".learn", rel));
+          return {
+            block: true,
+            reason: `vault: lesson state belongs in the space, not the repo. Write to ${join(space.dir, ".learn", rel)} instead (vault path ${vaultRel.split(sep).join("/")}).`,
+          };
+        }
+      }
+      return undefined;
+    }
     const space = readSpace(root, spaceName);
     if (!space) return undefined;
     const rel = relative(space.dir, file);
@@ -948,14 +1402,16 @@ export default function vault(pi: ExtensionAPI) {
         case "use": {
           const name = params.space;
           if (!name) return done("vault use needs space.");
-          if (!readSpace(root, name)) {
+          const space =
+            readSpace(root, name) ?? readSpace(root, nameSlug(name));
+          if (!space) {
             return done(
               `vault: no space "${name}". Existing: ${listSpaces(root).join(", ") || "(none)"}`,
             );
           }
-          setBinding(cwd, name);
+          setBinding(cwd, space.name);
           updateStatus(ctx);
-          return done(`vault: bound ${cwd} → ${name}`);
+          return done(`vault: bound ${cwd} → ${space.name} (${space.kind})`);
         }
         case "unuse": {
           if (!unbindCwd(cwd)) {
@@ -991,7 +1447,12 @@ export default function vault(pi: ExtensionAPI) {
         case "append": {
           if (!params.path || !params.text)
             return done("vault append needs path and text.");
-          const res = appendBlock(root, bound(), params.path, params.text);
+          const name = bound();
+          if (!name)
+            return done(
+              "vault append: no space bound to this cwd and none given. Bind with vault use or pass space:<name>.",
+            );
+          const res = appendBlock(root, name, params.path, params.text);
           return done(
             res.ok ? `Appended to ${res.file}` : `vault: ${res.error}`,
           );
@@ -1006,7 +1467,7 @@ export default function vault(pi: ExtensionAPI) {
           const res = appendBlock(
             root,
             name,
-            join(name, "logs", `${dateSlug()}.md`),
+            join("logs", `${dateSlug()}.md`),
             `## ${timeSlug()}\n\n${params.text}`,
           );
           return done(
@@ -1110,10 +1571,14 @@ export default function vault(pi: ExtensionAPI) {
           case "unlink": {
             const state = loadState();
             delete state.root;
-            delete state.spaces;
+            // Bindings stay: they are space-name-keyed and still valid if the
+            // vault is relinked elsewhere. /vault unuse releases them per-cwd.
             saveState(state);
             updateStatus(ctx);
-            notify("Vault unlinked.", "info");
+            notify(
+              `Vault unlinked. ${Object.keys(state.spaces ?? {}).length} cwd→space bindings kept for the next link.`,
+              "info",
+            );
             return;
           }
 
@@ -1237,9 +1702,17 @@ export default function vault(pi: ExtensionAPI) {
               notify("Usage: /vault append <path.md> <text>", "error");
               return;
             }
+            const name = boundSpace(cwd);
+            if (!name) {
+              notify(
+                "This directory is not bound to a space. /vault use <space> first.",
+                "error",
+              );
+              return;
+            }
             const res = appendBlock(
               root,
-              boundSpace(cwd),
+              name,
               rest[0],
               rest.slice(1).join(" "),
             );
@@ -1270,7 +1743,7 @@ export default function vault(pi: ExtensionAPI) {
               root,
               name,
               join("logs", `${dateSlug()}.md`),
-              `## ${text}`,
+              `## ${timeSlug()}\n\n${text}`,
             );
             notify(
               res.ok

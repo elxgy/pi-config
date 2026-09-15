@@ -3,7 +3,7 @@
   "theme": "pengus",
   "externalEditor": "zeditor --wait",
   "defaultProvider": "opencode-go",
-  "defaultModel": "muse-spark-1.3-contributor",
+  "defaultModel": "glm-5.3-flash",
   "defaultThinkingLevel": "medium",
   "defaultTools": [
     "read",
@@ -27,14 +27,11 @@
     "npm:pi-zentui"
   ],
   "enabledModels": [
-    "opencode/mimo-v2.5-free",
-    "opencode/nemotron-3-ultra-free",
-    "opencode/nemotron-3.5-lightning-free",
-    "opencode/muse-spark-1.2-contributor-free",
-    "opencode/muse-spark-1.3-contributor-free",
-    "opencode/ling-3.0-flash-fin-free",
     "opencode-go/omen-alpha",
-    "opencode-go/muse-spark-1.3-contributor"
+    "opencode-go/muse-spark-1.3-contributor",
+    "opencode-go/qwen3.8-flash",
+    "opencode-go/glm-5.3-flash",
+    "opencode-go/deepseek-v4.1-flash"
   ],
   "enableInstallTelemetry": false,
   "subagents": {
@@ -64,13 +61,13 @@
         "disabled": true
       },
       "scout": {
-        "model": "opencode-go/deepseek-v4-flash"
+        "model": "opencode-go/deepseek-v4.1-flash"
       },
       "researcher": {
         "model": "opencode-go/muse-spark-1.3-contributor"
       },
       "worker": {
-        "model": "opencode-go/qwen3.8-flash"
+        "model": "opencode-go/glm-5.3-flash"
       },
       "reviewer": {
         "model": "opencode-go/qwen3.8-flash"
