@@ -39,23 +39,24 @@ if [ -f "$AGENT_DIR/settings.json" ]; then
   log "Backed up existing settings.json"
 fi
 mkdir -p "$AGENT_DIR"
-log "Installing settings, AGENTS.md, theme, extension, skills, zentui config..."
+log "Installing settings, AGENTS.md, theme, extensions, skills, UI config..."
 cp "$TMP/repo/agent/settings.json" "$AGENT_DIR/settings.json"
 cp "$TMP/repo/agent/AGENTS.md" "$AGENT_DIR/AGENTS.md"
-cp "$TMP/repo/agent/zentui.json" "$AGENT_DIR/zentui.json"
+cp "$TMP/repo/agent/open-tui.json" "$AGENT_DIR/open-tui.json"
+cp "$TMP/repo/agent/keybindings.json" "$AGENT_DIR/keybindings.json"
 mkdir -p "$AGENT_DIR/themes"
-cp "$TMP/repo/agent/themes/pengus.json" "$AGENT_DIR/themes/pengus.json"
+cp -R "$TMP/repo/agent/themes/." "$AGENT_DIR/themes/"
 mkdir -p "$AGENT_DIR/extensions"
 cp "$TMP/repo/agent/extensions/mdlive.ts" "$AGENT_DIR/extensions/mdlive.ts"
 cp "$TMP/repo/agent/extensions/vault.ts" "$AGENT_DIR/extensions/vault.ts"
+cp "$TMP/repo/agent/extensions/builtin-tool-renderer.ts" "$AGENT_DIR/extensions/builtin-tool-renderer.ts"
+cp "$TMP/repo/agent/extensions/dashboard.ts" "$AGENT_DIR/extensions/dashboard.ts"
 # pi loads every *.ts AND *.js in extensions/ — a stale compiled copy next to
 # the source makes the loader register each tool twice ("Tool ... conflicts").
 rm -f "$AGENT_DIR/extensions"/*.js
 mkdir -p "$AGENT_DIR/vault/profiles"
 rm -rf "$AGENT_DIR/vault/profiles"/*
 cp "$TMP/repo/agent/vault/profiles"/*.md "$AGENT_DIR/vault/profiles/"
-mkdir -p "$AGENT_DIR/extensions/pi-tool-display"
-cp "$TMP/repo/agent/extensions/pi-tool-display/config.json" "$AGENT_DIR/extensions/pi-tool-display/config.json"
 mkdir -p "$AGENT_DIR/skills"
 rm -rf "$AGENT_DIR/skills"/*
 cp -R "$TMP/repo/agent/skills"/. "$AGENT_DIR/skills/"
@@ -88,6 +89,18 @@ if [ -d "$AGENT_DIR/npm/node_modules/typebox" ]; then
 elif [ ! -e "$AGENT_DIR/extensions/node_modules/typebox" ]; then
   log "Installing typebox for the mdlive/vault extensions..."
   (cd "$AGENT_DIR/extensions" && npm install --no-save typebox >/dev/null)
+fi
+
+# 5c. Extensions import @earendil-works/* packages. Keep them resolvable from
+# extensions/ (LSP/typecheck) and from the pi packages (pi-lens CLI) by
+# symlinking the managed pi install's node_modules.
+RELEASE_NODE_MODULES="$(ls -d "$AGENT_DIR"/install/releases/*/node_modules 2>/dev/null | sort -V | tail -1)"
+if [ -n "$RELEASE_NODE_MODULES" ] && [ -d "$RELEASE_NODE_MODULES/@earendil-works" ]; then
+  for d in "$AGENT_DIR/extensions/node_modules" "$AGENT_DIR/npm/node_modules"; do
+    mkdir -p "$d"
+    rm -rf "$d/@earendil-works"
+    ln -sfn "$RELEASE_NODE_MODULES/@earendil-works" "$d/@earendil-works"
+  done
 fi
 
 log "Done."

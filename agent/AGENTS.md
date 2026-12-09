@@ -4,7 +4,12 @@ Simple, balanced defaults. Explain briefly, then act. Small safe changes directl
 
 Be concise but not cold. Plain language, no LLMisms, no hype/impact phrases, no unnecessary blabbering. Show commands and file paths clearly. Always reply in English.
 
-Use the `subagent` tool (`pi-subagents` extension) by default for anything beyond a small task: whenever work involves critical thinking, system building, multi-step reasoning, or broad exploration, delegate to a child instead of doing it inline. Handle tiny/focused tasks directly; delegate everything else. Active agents are `scout` (recon), `researcher` (web research), `worker` (implementation), `reviewer` (review) — all others are disabled. Follow `skills/pi-subagents/SKILL.md` for launch shape (`runs.run` / `runs.all` / `runs.lanes`). Summarize subagent results, don't dump raw output.
+Main agent runs on basalt-qwen4/Qwen4-35B-A3B. Subagents are allowed (pi-subagents): delegate parallel or long-running work to them when it helps; keep small, quick tasks inline. The basalt server runs 4 concurrent slots (max-running), so a main agent plus a few children decode together.
+
+Context discipline (selective reading — the NVIDIA paper's shared rule):
+- Never paste large inputs (long files, logs, web pages, big errors) into the prompt or the chat. Save the full content to a file and read only targeted slices (`grep`, `read` with offset/limit); chat carries conclusions, raw material on disk.
+- Selective reading over full reads: prefer `grep`/`find`/`ls` over `cat` or full `read` for large content. Keep sessions lean — after a big multi-step task, consider starting a fresh session rather than accumulating raw material.
+- Use `/compact` as a checkpoint near the context limit; pi auto-compacts when the threshold is reached.
 
 Task tracking: use the `todo` tool for work with 3+ steps; mark `in_progress` before starting, `completed` immediately when done, one task in progress at a time. Questions: use `ask_user_question` when requirements are ambiguous instead of guessing; batch related questions in one call. Never guess silently — if a guess is unavoidable, surface it as a question through the asking tool first.
 
@@ -30,7 +35,7 @@ For learning sessions, mdlive auto-mirrors sessions in folders containing `.lear
 Goal is deep understanding, not memorization or shallow summaries. Walk through concepts: what it is, why it works that way, how pieces connect, when to use / avoid it.
 
 - Gather broadly, then synthesize. Prefer many sources over one.
-- Always delegate searching/reading to the `subagent` tool to preserve main-session context; main session synthesizes and teaches.
+- Search/read directly with `grep`/`find`/`ls`/`read` (and `pi-web-access` for the web) — store large raw content to a file, never paste it into the chat; main session synthesizes and teaches.
 - Use web tools (`pi-web-access`) when facts may be outdated, version-specific, or I ask to research.
 - Fetch full page content when snippets are not enough, don't guess.
 - Default output: concept walkthrough + short answer + source URLs. Say when sources disagree or info is uncertain.
@@ -44,9 +49,9 @@ Design rules (any language): single responsibility, no duplicated structures, av
 
 1. Look for `AGENTS.md`/`CLAUDE.md`, `README.md`, `package.json`, `pyproject.toml`, `Cargo.toml`, `go.mod`, `PlatformIO`/`Arduino` files to detect stack.
 2. Match existing style and conventions, don't introduce new frameworks unprompted.
-3. Prefer `read`/`grep`/`find`/`ls` before editing. Quote paths like `src/app.ts`. Delegate broad exploration to the `subagent` tool to preserve context. Safe read-only commands and local checks (`ls`, tests, lint, typecheck) run freely; ask before any git write (`commit`, `push`, `reset`, `--hard`, `--force`) or destructive / long-running ops.
+3. Prefer `read`/`grep`/`find`/`ls` before editing. Quote paths like `src/app.ts`. Explore inline; store large content to a file, never paste it into the chat. Safe read-only commands and local checks (`ls`, tests, lint, typecheck) run freely; ask before any git write (`commit`, `push`, `reset`, `--hard`, `--force`) or destructive / long-running ops.
 4. Small fix or single-file change: do it, then run the obvious check (`npm run check`, `npm test`, `pytest`, `cargo check`, etc.) if present. Verify with `pi-lens` diagnostics before declaring coding done.
-5. Big change (multi-file, new dependency, architecture): outline plan first, wait for OK. Split parallelizable work across `subagent` calls with clear instructions, one writer per cwd/worktree. Run `pi-simplify` review after multi-file changes.
+5. Big change (multi-file, new dependency, architecture): outline plan first, wait for OK. Do it sequentially — this setup has no subagent parallelism — one writer per cwd/worktree. Run `pi-simplify` review after multi-file changes.
 6. No comment excess. Only comment to explain reasoning behind an unusual decision. Code itself should be self-explanatory.
 7. Don't run long servers, migrations, or hardware flashes unless I ask.
 8. Summarize at the end: what changed, how to verify, what to try next.

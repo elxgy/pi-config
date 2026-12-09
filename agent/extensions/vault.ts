@@ -1726,10 +1726,17 @@ export default function vault(pi: ExtensionAPI) {
           case "log": {
             const root = requireRoot(notify);
             if (!root) return;
-            const text = rest.join(" ");
+            let text = rest.join(" ");
             if (!text) {
-              notify("Usage: /vault log <what was completed>", "error");
-              return;
+              // No text: summarize the session's own tool calls so the user
+              // doesn't have to author the entry. Mechanical, not prose — the
+              // extension has no LLM — but it "does its shit" from the branch.
+              const summary = summarizeBranch(ctx.sessionManager);
+              if (!summary) {
+                notify("Nothing to log: no tool calls this session.", "info");
+                return;
+              }
+              text = summary;
             }
             const name = boundSpace(cwd);
             if (!name) {
@@ -1799,6 +1806,115 @@ function requireRoot(
   if (!root)
     notify("/vault: no vault linked. /vault link <path> first.", "error");
   return root;
+}
+
+// Summarize a session's own tool calls into a short log line, so `/vault log`
+// with no text can fill itself in from the branch instead of the user authoring
+// it. Pure JS (no LLM), so this is a mechanical trace, not natural prose — but
+// it names the real files and actions that happened this session.
+const SUMMARIZE_SKIP_TOOLS = new Set(["read", "effective_config", "project_scan"]);
+
+function summarizeBranch(sm: { getBranch: () => unknown[] }): string {
+  const branch = (sm?.getBranch?.() ?? []) as Array<Record<string, unknown>>;
+  const items: string[] = [];
+
+  for (const entry of branch) {
+    if (!entry || typeof entry !== "object") continue;
+    const msg = entry.message as { role?: unknown; content?: unknown } | undefined;
+    if (msg?.role !== "assistant") continue;
+    const content = msg.content as Array<Record<string, unknown>> | undefined;
+    if (!Array.isArray(content)) continue;
+    for (const part of content) {
+      // Branch entries store tool calls as { type: "toolCall", name, arguments }.
+      if (part.type !== "toolCall" || typeof part.name !== "string") continue;
+      const name = part.name;
+      if (SUMMARIZE_SKIP_TOOLS.has(name)) continue;
+      const rawArgs = part.arguments;
+      const args =
+        typeof rawArgs === "string"
+          ? (() => {
+              try {
+                return JSON.parse(rawArgs) as Record<string, unknown>;
+              } catch {
+                return {};
+              }
+            })()
+          : (rawArgs as Record<string, unknown> ?? {});
+
+      const phrase = phraseForTool(name, args);
+      if (phrase) items.push(phrase);
+    }
+  }
+
+  // Collapse consecutive duplicates, then render as a scannable bullet list.
+  const deduped: string[] = [];
+  for (const it of items) {
+    if (deduped.length && deduped[deduped.length - 1] === it) continue;
+    deduped.push(it);
+  }
+  if (deduped.length === 0) return "";
+  return deduped.map((d) => `- ${d}`).join("\n");
+}
+
+function phraseForTool(name: string, args: Record<string, unknown>): string {
+  const path = typeof args.path === "string" ? args.path : undefined;
+  switch (name) {
+    case "write":
+      return path ? `Created ${relToVault(path)}` : "Ran write";
+    case "edit":
+      return path ? `Edited ${relToVault(path)}` : "Ran edit";
+    case "rm":
+    case "bash": {
+      const cmd = typeof args.command === "string" ? args.command : undefined;
+      if (!cmd) return name === "bash" ? "Ran bash" : "";
+      const m = cmd.trim().match(/^(\w+)\s*(.*)$/);
+      const bin = m?.[1];
+      const rest = (m?.[2] ?? "").trim();
+      // Only surface bash that materially changes the workspace.
+      if (!/^mkdir|rm|mv|cp|ln|git|npm|pnpm|yarn|node|sed|cat|grep/.test(bin)) return "";
+      const target = rest.replace(/^-[a-zA-Z]+( \S+)?/g, "").trim();
+      const where = target ? ` ${relToVault(target)}` : "";
+      return bin === "mkdir"
+        ? `Created directory${where}`
+        : bin === "rm"
+          ? `Removed ${where}`
+          : `${bin}${where}`;
+    }
+    case "vault": {
+      const action = typeof args.action === "string" ? args.action : "";
+      const space = typeof args.space === "string" ? args.space : undefined;
+      const name2 = typeof args.name === "string" ? args.name : undefined;
+      if (action === "new" && name2) return `Created ${name2} space`;
+      if (action === "use" && space) return `Bound to ${space}`;
+      if (action === "log") return "Logged session";
+      if (action) return `vault:${action}`;
+      return "";
+    }
+    case "subagent":
+      return "Ran subagent";
+    default:
+      return `ran ${name}`;
+  }
+}
+
+// Prefer vault-relative paths so the log reads like the vault, not the cwd.
+// Files outside the vault (config, extensions) fall back to agent-dir-relative
+// so they read as `settings.json` instead of a 20-char absolute path.
+function relToVault(p: string): string {
+  const pathMod = require("node:path");
+  const abs = pathMod.resolve(p);
+  for (const root of [linkedRoot(), agentDir()]) {
+    if (!root) continue;
+    let base = root;
+    try {
+      base = pathMod.realpathSync(root);
+    } catch {
+      /* fall through with unresolved root */
+    }
+    const rel = pathMod.relative(base, abs);
+    if (rel && !rel.startsWith("..") && !pathMod.isAbsolute(rel)) return rel;
+  }
+  return p;
 }
 
 function updateStatus(ctx: ExtensionCommandContext | ExtensionContext): void {

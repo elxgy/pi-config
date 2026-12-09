@@ -6,3 +6,6 @@ node_modules_real/
 # vault extension runtime state (never user content)
 vault.json
 vault-mirror.json
+
+# extension-local module-resolution symlinks (install.sh recreates them)
+agent/extensions/node_modules/

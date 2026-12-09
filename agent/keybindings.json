@@ -1,0 +1,8 @@
+{
+  "$schema": "https://pi.dev/schemas/keybindings.schema.json",
+  "app.session.new": "ctrl+shift+n",
+  "app.session.tree": "alt+t",
+  "app.session.resume": "alt+r",
+  "tui.editor.historyPrevious": "alt+p",
+  "tui.editor.historyNext": "alt+n"
+}
