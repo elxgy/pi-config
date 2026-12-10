@@ -583,8 +583,7 @@ function fleetLine(run: FleetRowView, theme: Theme, phase: number): string {
     : run.status === "failed" ? theme.fg("warning", GLYPHS.stall)
     : theme.fg("success", GLYPHS.done);
   const status = active ? run.status : run.status === "failed" ? "failed" : "done";
-  const task = run.task ? ` · ${truncateToWidth(run.task, 20, "…")}` : "";
-  return `${glyph} ${run.agent} · ${status}${task}`;
+  return `${glyph} ${run.agent} · ${status}`;
 }
 
 function buildHeader(
@@ -1107,10 +1106,10 @@ function buildPanel(
             ...(data.sessionName ? [value(data.repoName)] : []),
           ],
           model: () => data.modelId ? [
-            value("Model  ") + theme.fg("text", data.modelId)
-            + (data.thinkingLevel && data.thinkingLevel !== "off"
-              ? theme.fg("dim", " · ") + theme.fg("accent", data.thinkingLevel)
-              : ""),
+            clip(value("Model  ") + theme.fg("text", data.modelId)
+              + (data.thinkingLevel && data.thinkingLevel !== "off"
+                ? theme.fg("dim", " · ") + theme.fg("accent", data.thinkingLevel)
+                : "")),
           ] : [],
           context: () => [
             heading("Context"),
@@ -1173,7 +1172,7 @@ function buildPanel(
           },
           subagents: () => data.subagents.length
             ? [heading("Subagents"),
-              ...data.subagents.map((run) => value(fleetLine(run, theme, getPhase()))),
+              ...data.subagents.map((run) => value(clip(fleetLine(run, theme, getPhase())))),
               ...(data.fleetMore ? [value(theme.fg("dim", `+${data.fleetMore} more`))] : [])]
             : [],
           statuses: () => data.queue.length
@@ -2029,8 +2028,12 @@ function installCopyButtons(options: {
         const toolTheme = options.getTheme();
         const bg = this.result === undefined ? "toolPendingBg"
           : this.result.isError ? "toolErrorBg" : "toolSuccessBg";
-        const bgAnsi = backgroundAnsi(toolTheme.colors[bg], toolTheme.getColorMode());
-        return lines.map((line) => line === "" ? fillRow(line, bgAnsi, width) : line);
+        // Same ansi the card's own Box fill uses (statusBg → theme.bg).
+        const bgAnsi = toolTheme.bg(bg, "");
+        // Only fill the blanks when the card's rows actually carry that bg
+        // (the image case); untinted cards keep their blanks transparent.
+        const tinted = bgAnsi !== "" && lines.some((line) => line !== "" && line.includes(bgAnsi));
+        return lines.map((line) => line === "" && tinted ? fillRow(line, bgAnsi, width) : line);
       });
     })(),
   ];
