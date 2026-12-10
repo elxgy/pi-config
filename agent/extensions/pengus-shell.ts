@@ -38,7 +38,7 @@ import {
   backgroundAnsi,
   Box,
   compositeTuiLine,
-  colorToHex,
+  foregroundAnsi,
   getCapabilities,
   getCellDimensions,
   getImageDimensions,
@@ -687,7 +687,8 @@ function buildStrip(
               cells.push(glyph === " "
                 ? " "
                 : styleTextWithAnsi(glyph,
-                    colorToHex(mixColors(parseColor(BG), theme.colors.accent, intensity * WAVE_PEAK)),
+                    foregroundAnsi(mixColors(parseColor(BG), theme.colors.accent, intensity * WAVE_PEAK),
+                      theme.getColorMode()),
                     undefined, {}));
             }
             segments.push(cells.join("") + " " + theme.fg("text", "esc") + theme.fg("dim", " interrupt"));
