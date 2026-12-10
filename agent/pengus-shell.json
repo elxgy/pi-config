@@ -19,5 +19,6 @@
     { "id": "context", "on": true },
     { "id": "hints", "on": true }
   ],
-  "bubbleTintRatio": 0.08
+  "bubbleTintRatio": 0.08,
+  "panelTintRatio": 0.25
 }

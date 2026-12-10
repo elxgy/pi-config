@@ -38,6 +38,8 @@
     "text": "",
     "thinkingText": "muted",
     "selectedBg": "active",
+    "scrollbarTrack": "element",
+    "scrollbarThumb": "lineStrong",
     "searchMatchBg": "searchBg",
     "searchMatchText": "cyan",
     "userMessageBg": "editorBg",

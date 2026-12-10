@@ -51,6 +51,7 @@ import {
   imageFallback,
   Markdown,
   mixColors,
+  parseColor,
   Marked,
   Spacer,
   stripTerminalSequences,
@@ -77,10 +78,10 @@ import { basename, isAbsolute, join, relative, sep } from "node:path";
 const BG = "#16161D"; // kengus bg
 const REASSERT_MS = 1500;
 const GIT_REFRESH_MS = 2000;
-const PULSE_MS = 500; // header spinner / pulse phase tick
-const PULSE_DOTS = 8;
+const PULSE_MS = 500; // header spinner cadence
 const LABEL_WIDTH = 9; // widest row label ("SUBAGENTS")
 const BAR_WIDTH = 10;
+const PANEL_FILL_ROWS = 400; // taller than any viewport; the layout clips it
 
 // ---------------------------------------------------------------- shell config
 
@@ -96,6 +97,7 @@ type ShellConfig = {
   panelRows: Array<{ id: PanelRowId; on: boolean }>;
   stripSegments: Array<{ id: StripSegmentId; on: boolean }>;
   bubbleTintRatio: number;
+  panelTintRatio: number;
 };
 
 function defaultShellConfig(): ShellConfig {
@@ -105,11 +107,13 @@ function defaultShellConfig(): ShellConfig {
     panelRows: PANEL_ROW_IDS.map((id) => ({ id, on: true })),
     stripSegments: STRIP_SEGMENT_IDS.map((id) => ({ id, on: true })),
     bubbleTintRatio: 0.08,
+    panelTintRatio: 0.25,
   };
 }
 
 // File-order entries win; ids the file omits keep their default place and on
-// state, so a partial file never drops a row silently.
+// state, so a partial file never drops a row silently. An empty array means
+// the same as an omitted one: every default row on, in default order.
 function orderedRows<T extends string>(
   value: unknown,
   ids: readonly T[],
@@ -169,14 +173,23 @@ function loadShellConfig(path: string, notify: (keys: string[]) => void): ShellC
   if (panelWidth !== undefined) config.panelWidth = panelWidth;
   const minWidthForPanel = integerField("minWidthForPanel", 60, 240);
   if (minWidthForPanel !== undefined) config.minWidthForPanel = minWidthForPanel;
-  const ratio = record.bubbleTintRatio;
-  if (ratio !== undefined) {
-    if (typeof ratio === "number" && ratio >= 0 && ratio <= 1) config.bubbleTintRatio = ratio;
-    else rejected.push("bubbleTintRatio");
-  }
+  const ratioField = (key: "bubbleTintRatio" | "panelTintRatio"): void => {
+    const value = record[key];
+    if (value === undefined) return;
+    if (typeof value === "number" && value >= 0 && value <= 1) config[key] = value;
+    else rejected.push(key);
+  };
+  ratioField("bubbleTintRatio");
+  ratioField("panelTintRatio");
   config.panelRows = orderedRows(record.panelRows, PANEL_ROW_IDS, rejected, "panelRows");
   config.stripSegments = orderedRows(record.stripSegments, STRIP_SEGMENT_IDS, rejected, "stripSegments");
-  if (rejected.length > 0) notify(rejected);
+  // The main column keeps 20 columns beside the panel; a too-small
+  // minWidthForPanel would collapse it, so the pair is validated together.
+  if (config.minWidthForPanel < config.panelWidth + 20) {
+    config.minWidthForPanel = config.panelWidth + 20;
+    rejected.push("minWidthForPanel");
+  }
+  if (rejected.length > 0) notify([...new Set(rejected)]);
   return config;
 }
 
@@ -317,10 +330,12 @@ type PanelData = {
   configRevision: number; // bumps on every config load; equality-relevant
 };
 
-// One unit dialect everywhere (panel, strip, telemetry): uppercase K/M.
+// One unit dialect everywhere (panel, strip, telemetry): uppercase K/M. The
+// K branch stops just under the rounding boundary so 999950 reads 1.0M, not
+// 1000.0K.
 function fmtTokens(n: number): string {
   if (n < 1000) return `${n}`;
-  if (n < 1_000_000) return `${(n / 1000).toFixed(1)}K`;
+  if (n < 999_950) return `${(n / 1000).toFixed(1)}K`;
   return `${(n / 1_000_000).toFixed(1)}M`;
 }
 
@@ -467,7 +482,7 @@ function buildHeader(
         ? theme.fg("accent", SPINNER_FRAMES[state.pulsePhase % SPINNER_FRAMES.length]) + " "
         : "";
       const left = ` ${theme.fg("accent", theme.bold("π"))} ${spinner}${theme.fg("text", name)} ${theme.fg("dim", "· pengus-shell")}`;
-      return [truncateToWidth(left, width)];
+      return [truncateToWidth(left, width, "…")];
     },
     invalidate() {},
   };
@@ -478,18 +493,15 @@ function buildHeader(
 // main column is narrow. Key hints sit right-aligned.
 type StripState = {
   running: boolean;
-  pulsePhase: number;
   subagents: number;
   tools: number;
 };
-
-
 
 // opencode's strip dots never move: dim and static in both states; the
 // working state reads as the dots plus the `esc interrupt` segment.
 function pulseDots(theme: Theme): string {
   let dots = "";
-  for (let index = 0; index < PULSE_DOTS; index += 1) {
+  for (let index = 0; index < SPINNER_FRAMES.length; index += 1) {
     dots += theme.fg("dim", "·");
   }
   return dots;
@@ -535,8 +547,9 @@ function buildStrip(
         if (entry.id === "context" && data !== undefined && data.contextTokens !== null) {
           const percent = data.contextPercent
             ?? (data.contextTokens / Math.max(1, data.contextWindow)) * 100;
+          const clamped = Math.min(100, Math.max(0, percent));
           segments.push(theme.fg("text", fmtTokens(data.contextTokens))
-            + theme.fg("dim", ` (${Math.round(percent)}%)`));
+            + theme.fg("dim", ` (${Math.round(clamped)}%)`));
         }
       }
       const hints = theme.fg("text", "ctrl+p") + theme.fg("dim", " model")
@@ -544,20 +557,26 @@ function buildStrip(
       const hintsWidth = hintsOn ? visibleWidth(hints) : 0;
       // Keep the longest contiguous priority prefix that fits in the row; the
       // right-aligned hints are lowest priority and only join leftover space.
+      // The last column stays base bg: the strip is in the main column, whose
+      // right edge meets the panel tint, so nothing may touch it.
+      const usable = Math.max(1, width - 1);
       const kept: string[] = [];
       let used = 0;
       for (const segment of segments) {
         const segmentWidth = visibleWidth(segment);
         const cost = kept.length === 0 ? segmentWidth : used + 3 + segmentWidth; // " · " separator
-        if (cost > width) break;
+        if (cost > usable) break;
         kept.push(segment);
         used = cost;
       }
       let line = kept.join(theme.fg("dim", " · "));
-      if (hintsOn && kept.length > 0 && width - used >= hintsWidth + 2) {
-        line += " ".repeat(width - used - hintsWidth) + hints;
+      // Hints also stand alone when every other segment dropped: a hints-only
+      // strip still right-aligns them.
+      if (hintsOn && (kept.length === 0 ? usable >= hintsWidth + 2 : usable - used >= hintsWidth + 2)) {
+        const gap = kept.length === 0 ? usable - hintsWidth : usable - used - hintsWidth;
+        line = kept.length === 0 ? " ".repeat(gap) + hints : line + " ".repeat(gap) + hints;
       }
-      return [truncateToWidth(line, width, "…")];
+      return [truncateToWidth(line, usable, "…")];
     },
     invalidate() {},
     dispose() {},
@@ -596,11 +615,10 @@ type EditorFieldBag = {
 
 function boxedEditor(inner: EditorComponent, getTheme: () => Theme, getTintRatio: () => number): EditorComponent {
   const innerFields = inner as EditorFieldBag;
-  // The accent bar below covers column 0; with the editor's default paddingX
-  // of 0 the first grapheme of the text would sit under it. One column of
-  // padding moves the text clear of the bar; handleMouse and the cursor
+  // The accent bar covers column 0 and the gap column 1, so two columns of
+  // padding keep the first grapheme clear of both; handleMouse and the cursor
   // overflow column account for paddingX internally, so they stay exact.
-  innerFields.setPaddingX?.(1);
+  innerFields.setPaddingX?.(2);
   // pi repaints the editor's top/bottom rules with the thinking-level border
   // colour on every level change; the card grammar has no rules, so own the
   // property here and blank the ─ glyphs to spaces — the line heights stay,
@@ -621,7 +639,7 @@ function boxedEditor(inner: EditorComponent, getTheme: () => Theme, getTintRatio
       // rules. The fill is the accent-tinted user-message tone; borderColor
       // below blanks the inner rules so only fill and bar read.
       const bg = tintedCardBg(theme, getTintRatio());
-      return lines.map((line) => withAccentColumn(styleTextWithAnsi(line, undefined, bg, {}), theme, width));
+      return lines.map((line) => withBarGapGutter(styleTextWithAnsi(line, undefined, bg, {}), theme, width));
     },
     invalidate(): void { inner.invalidate(); },
     getText(): string { return inner.getText(); },
@@ -667,10 +685,10 @@ function boxedEditor(inner: EditorComponent, getTheme: () => Theme, getTintRatio
   }
   // pi re-copies the settings paddingX (default 0) onto every editor it
   // creates and on every padding change; unclamped that would slide the first
-  // grapheme back under the accent bar, so forwarded writes keep one column
-  // of padding clear.
+  // grapheme back under the accent bar and gap, so forwarded writes keep two
+  // columns of padding clear.
   boxedFields.setPaddingX = (padding: number): void => {
-    innerFields.setPaddingX?.(Math.max(1, padding));
+    innerFields.setPaddingX?.(Math.max(2, padding));
   };
   if (typeof innerFields.setWorkingStatusIndicator === "function") {
     boxedFields.embedWorkingStatus = true;
@@ -737,9 +755,35 @@ function mcpStatusColor(status: string): ThemeColor {
   return "dim";
 }
 
-/** opencode's single left accent column; the user bubble and the editor card share it. */
-function withAccentColumn(line: string, theme: Theme, width: number): string {
-  return compositeTuiLine(line, theme.fg("accent", "▎"), 0, 1, width);
+// pi-tui's segment extraction drops a line's zero-width OSC 133 zone markers
+// when compositing at col 0, and altScreen.previousPrompt/nextPrompt jump on
+// them; lift each line's markers off before compositing, re-attach after.
+const OSC_ZONE_PREFIX = /^\x1b\]133;[ABC](?:\x07|\x1b\\)+/;
+function liftZone(line: string): [string, string] {
+  const zone = OSC_ZONE_PREFIX.exec(line)?.[0] ?? "";
+  return [zone, line.slice(zone.length)];
+}
+
+const CARD_SHIFT = 2; // accent bar + base-bg gap column in front of every card fill
+
+// opencode's card grammar: the accent bar stands alone on the base bg and one
+// base-bg column separates it from the card fill. The caller renders the card
+// content CARD_SHIFT columns narrower so bar + gap + fill add up to the width.
+function withBarGap(line: string, theme: Theme): string {
+  const [zone, body] = liftZone(line);
+  return zone + theme.fg("accent", "▎") + " " + body;
+}
+
+// Editor-card variant: the inner editor pads every line to full width, so the
+// bar, the gap column and the panel-side gutter column are carved out of the
+// fill instead of shifting it. Text columns never move, hence the mouse
+// forwarding keeps its coordinates.
+function withBarGapGutter(line: string, theme: Theme, width: number): string {
+  if (width < 4) return withBarGap(line, theme);
+  const gap = " ";
+  let out = compositeTuiLine(line, theme.fg("accent", "▎"), 0, 1, width);
+  out = compositeTuiLine(out, gap, 1, 1, width);
+  return compositeTuiLine(out, gap, width - 1, 1, width);
 }
 
 /** Bubble/editor fill: the accent mixed into the user-message background so
@@ -747,6 +791,13 @@ function withAccentColumn(line: string, theme: Theme, width: number): string {
  *  mixColors' amount weights the SECOND argument, so the bg leads. */
 function tintedCardBg(theme: Theme, ratio: number): string {
   return backgroundAnsi(mixColors(theme.colors.userMessageBg, theme.colors.accent, ratio),
+    theme.getColorMode());
+}
+
+/** Panel column fill: the painted BG mixed toward the theme surface (kengus
+ *  exposes that value as the borderMuted/element var); ratio from the config. */
+function tintedPanelBg(theme: Theme, ratio: number): string {
+  return backgroundAnsi(mixColors(parseColor(BG), theme.colors.borderMuted, ratio),
     theme.getColorMode());
 }
 
@@ -811,7 +862,21 @@ function buildPanel(
           if (entry.on) lines.push(...builders[entry.id]());
         }
       }
-      return lines.map((line) => truncateToWidth(line, width, "…"));
+      // The panel reads as its own surface: one row mechanism for every row —
+      // content rows and empty filler rows alike are clipped, padded and then
+      // styled with the same tint escape, so no row can fall back to base bg
+      // and the column stays uniform from the first row to the last.
+      const panelBg = tintedPanelBg(theme, shellConfig.panelTintRatio);
+      const panelRow = (text: string): string => {
+        const clipped = truncateToWidth(text, width, "…");
+        const padded = clipped + " ".repeat(Math.max(0, width - visibleWidth(clipped)));
+        return styleTextWithAnsi(padded, undefined, panelBg, {});
+      };
+      const painted = lines.map(panelRow);
+      for (let row = painted.length; row < PANEL_FILL_ROWS; row += 1) {
+        painted.push(panelRow(""));
+      }
+      return painted;
     },
     invalidate() {},
   };
@@ -1406,6 +1471,9 @@ function installCopyButtons(options: {
   }
   let installed = true;
   const active = () => installed && options.isEnabled() && options.getTui()?.mode === "fullscreen";
+  // Set while a user bubble renders its block CARD_SHIFT columns narrow; the
+  // copy regions of that block move right by the same amount.
+  let userBlockShift = 0;
   let markdownRegions = new WeakMap<object, MarkdownState>();
   let userRegions = new WeakMap<object, { region: CopyRegion; source: readonly string[]; label: string; width: number; lines: readonly string[] }>();
   const markerPrefix = `${MARKER_PREFIX}${randomUUID()}:`;
@@ -1527,7 +1595,7 @@ function installCopyButtons(options: {
               from += labelAt + LABEL.length;
               continue;
             }
-            const region = { row, col: visibleWidth(clean), width: LABEL.length,
+            const region = { row, col: visibleWidth(clean) + userBlockShift, width: LABEL.length,
               text: restoreTabs(source, currentOrdinal, block.text) };
             regionTargets.set(region, `${currentOrdinal}\0${source}`);
             regions.push(region);
@@ -1562,13 +1630,23 @@ function installCopyButtons(options: {
     }),
     patch(userProto, "render", function (this: UserMessageInternals, width) {
       if (!installed) return originalUserRender.call(this, width);
-      const nativeLines = originalUserRender.call(this, width);
       const pad = typeof this.outputPad === "number" ? this.outputPad : 1;
       const col = width - pad - LABEL.length;
       if (!active()) {
         cancelStalePress(this, []);
         userRegions.delete(this);
-        return nativeLines;
+        return originalUserRender.call(this, width);
+      }
+      // bar | gap | fill: the block renders CARD_SHIFT columns narrower and is
+      // composited after the bar and the gap column, so the Markdown's own
+      // paddingX reads as the text inset inside the fill. userBlockShift tells
+      // the Markdown copy-region pass about the shift so clicks still land.
+      userBlockShift = CARD_SHIFT;
+      let nativeLines: readonly string[];
+      try {
+        nativeLines = originalUserRender.call(this, width - CARD_SHIFT);
+      } finally {
+        userBlockShift = 0;
       }
       const theme = options.getTheme();
       const tint = tintedCardBg(theme, options.getTintRatio());
@@ -1580,10 +1658,11 @@ function installCopyButtons(options: {
         styleTextWithAnsi(line.split(nativeBg).join(tint), undefined, tint, {});
       // opencode's accent bar down the user bubble's left edge; the tint
       // re-fills pi's own user-message background so bar and fill agree.
-      if (nativeLines.length < 2 || col < 1 || typeof this.text !== "string") {
+      const card = (line: string): string => withBarGap(tinted(line), theme);
+      if (nativeLines.length < 2 || col < CARD_SHIFT || typeof this.text !== "string") {
         cancelStalePress(this, []);
         userRegions.delete(this);
-        return nativeLines.map((line) => withAccentColumn(tinted(line), theme, width));
+        return nativeLines.map(card);
       }
       // The last row is the bubble's bottom padding, so the label never shares a row with a code-block label.
       const row = nativeLines.length - 1;
@@ -1593,7 +1672,7 @@ function installCopyButtons(options: {
         && cached.region.row === row && cached.region.col === col && cached.region.text === this.text) {
         return cached.lines;
       }
-      const lines = nativeLines.map((line) => withAccentColumn(tinted(line), theme, width));
+      const lines = nativeLines.map(card);
       lines[row] = compositeTuiLine(lines[row] ?? "", button, col, LABEL.length, width);
       const region = { row, col, width: LABEL.length, text: this.text };
       cancelStalePress(this, [region]);
@@ -2047,7 +2126,7 @@ export default function pengusShell(pi: ExtensionAPI): void {
     running = true;
     if (pulseTimer !== undefined) return;
     pulseTimer = setInterval(() => {
-      pulsePhase = (pulsePhase + 1) % PULSE_DOTS;
+      pulsePhase = (pulsePhase + 1) % SPINNER_FRAMES.length;
       nudge();
     }, PULSE_MS);
     pulseTimer.unref();
@@ -2110,7 +2189,7 @@ export default function pengusShell(pi: ExtensionAPI): void {
   pi.on("session_start", (_event, ctx) => {
     lastCtx = ctx;
     shellConfig = loadShellConfig(join(getAgentDir(), "pengus-shell.json"), (keys) => {
-      if (ctx.hasUI) ctx.ui.notify(`pengus-shell: bad config value(s) ${keys.join(", ")} — defaults kept`, "warning");
+      if (ctx.hasUI) ctx.ui.notify(`pengus-shell: ignored bad config value(s) ${keys.join(", ")} — defaults kept for those`, "warning");
     });
     configRevision += 1;
     refreshSnapshot();
@@ -2133,7 +2212,6 @@ export default function pengusShell(pi: ExtensionAPI): void {
       footerData = data;
       return buildStrip(() => snapshot, () => ({
         running,
-        pulsePhase,
         subagents: children.size,
         tools: activeTools.size,
       }), theme);
