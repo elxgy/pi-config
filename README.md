@@ -35,11 +35,13 @@ Requirements: Linux/macOS, Node.js ≥ 22 with npm, `git`.
 | `~/.pi/agent/extensions/pi-basalt-phases/` | Project SWARM's Pi side (skeleton): phase-triggered Basalt hot-swap orchestration — provider/virtual-model routing, phase store, telemetry. Developed with `~/Projects/SWARM`; loaded via the `pi.extensions` manifest |
 | `~/.pi/agent/pengus-shell.json` | chrome config: `panelWidth`, `minWidthForPanel` (keeps at least 20 transcript columns plus the gutter), ordered `panelRows` / `stripSegments` with per-row on/off (`[]` = all default rows on, in default order), `bubbleTintRatio` (accent mixed into the bubble/editor fill), `panelTintRatio` (bg mixed toward the theme surface for the panel column); loaded at session_start — mid-session edits need a session replacement; missing or bad values fall back to the defaults with a notify |
 | `~/.pi/agent/skills/*` | teach / probe / learn-profile / learn-verify / learn-visual (one-to-one tutoring skills) |
-| `~/.config/mcp/mcp.json` | context7 MCP server (no status icon) |
+| `~/.pi/agent/mcp.json` | context7 MCP server — pi's **builtin** MCP (no adapter extension); `/mcp` and `pi mcp list` manage it |
+| `~/.pi/agent/sol-pi.json` | SoL-Pi config: all four efficiency mechanisms on, Evidence-Preserving Reducer on `basalt-qwen4/Qwen4-35B-A3B`, `cacheWriteReadRatio: 0` (local server: cache writes cost nothing extra) |
+| `~/.pi/agent/agents/*.md` | subagent profiles (scout, researcher, reviewer, planner, worker) overriding the `pengus-subagents` builtins; all pinned to `basalt-qwen4/Qwen4-35B-A3B` |
 | `~/.pi-lens/config.json` | Enables LSP by default. This checkout also warms TypeScript through `.pi-lens.json`. |
-| pi packages | `pi-web-access`, `pi-lens`, `pi-simplify`, `pi-mcp-adapter`, `SoL-Pi` |
+| pi packages | `pi-web-access`, `pi-lens`, `pi-simplify`, `SoL-Pi` |
 
-Re-running is safe: files are overwritten from the repo, your `auth.json` and sessions are never touched. An existing `~/.config/mcp/mcp.json` is backed up first.
+Re-running is safe: files are overwritten from the repo, your `auth.json` and sessions are never touched. A stale `~/.config/mcp/mcp.json` (retired pi-mcp-adapter location) is backed up once and removed.
 
 **Terminal requirement:** the kengus background paint travels as an OSC 11 sequence, which tmux swallows unless `~/.tmux.conf` has `set -g allow-passthrough on` (already set on this machine; outside tmux no config is needed).
 
@@ -64,11 +66,13 @@ Re-running is safe: files are overwritten from the repo, your `auth.json` and se
 ```text
 agent/          # dropped into ~/.pi/agent/
   settings.json  AGENTS.md  keybindings.json
+  mcp.json  sol-pi.json
+  agents/{scout,researcher,reviewer,planner,worker}.md
   themes/{pengus,kengus}.json
   extensions/{mdlive,vault,builtin-tool-renderer,pengus-shell}.ts
   extensions/{pengus-questions,pengus-todo,pengus-subagents}.ts
   vault/profiles/{project,study}.md
   skills/{teach,probe,learn-*}
-config/mcp.json # → ~/.config/mcp/mcp.json
+config/pi-lens.json
 install.sh
 ```

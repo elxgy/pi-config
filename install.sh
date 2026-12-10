@@ -68,13 +68,16 @@ mkdir -p "$AGENT_DIR/skills"
 rm -rf "$AGENT_DIR/skills"/*
 cp -R "$TMP/repo/agent/skills"/. "$AGENT_DIR/skills/"
 
-# 4. global MCP config (pi-mcp-adapter: context7, no status icon)
+# 4. native MCP (pi builtin: context7), SoL-Pi config, subagent profiles
+cp "$TMP/repo/agent/mcp.json" "$AGENT_DIR/mcp.json"
+cp "$TMP/repo/agent/sol-pi.json" "$AGENT_DIR/sol-pi.json"
+mkdir -p "$AGENT_DIR/agents"
+cp "$TMP/repo/agent/agents"/*.md "$AGENT_DIR/agents/"
+# Retired: the pi-mcp-adapter config location (one-time backup).
 if [ -f "$HOME/.config/mcp/mcp.json" ]; then
-  cp "$HOME/.config/mcp/mcp.json" "$HOME/.config/mcp/mcp.json.bak.$(date +%s)"
-  log "Backed up existing ~/.config/mcp/mcp.json"
+  cp "$HOME/.config/mcp/mcp.json" "$HOME/.config/mcp/mcp.json.bak.retired-mcp-adapter"
 fi
-mkdir -p "$HOME/.config/mcp"
-cp "$TMP/repo/config/mcp.json" "$HOME/.config/mcp/mcp.json"
+rm -f "$HOME/.config/mcp/mcp.json"
 
 # Persist the LSP default without overwriting other pi-lens settings.
 lens_config="${PI_LENS_CONFIG_PATH:-$HOME/.pi-lens/config.json}"

@@ -1,0 +1,10 @@
+{
+	"version": 1,
+	"actionFusion": true,
+	"observationPack": true,
+	"evidencePreservingReducer": true,
+	"evidencePreservingReducerProvider": "basalt-qwen4",
+	"evidencePreservingReducerModel": "Qwen4-35B-A3B",
+	"onlineContextCompact": true,
+	"cacheWriteReadRatio": 0
+}

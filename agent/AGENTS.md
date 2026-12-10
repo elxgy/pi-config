@@ -13,6 +13,13 @@ Context discipline (selective reading — the NVIDIA paper's shared rule):
 
 Task tracking: use the `todo` tool for work with 3+ steps; mark `in_progress` before starting, `completed` immediately when done, one task in progress at a time. Questions: use `ask_user_question` when requirements are ambiguous instead of guessing; batch related questions in one call. Never guess silently — if a guess is unavoidable, surface it as a question through the asking tool first.
 
+## SoL-Pi efficiency (all mechanisms enabled globally)
+
+- Action Fusion: when an `edit`/`write` is predictably followed by one validation command (test, lint, typecheck, build), pass it as `then_run` in the same call instead of spending a separate bash turn. Only fuse when the follow-up is certain — no speculative commands.
+- ObservationPack: large tool results may arrive as handles; recall exact slices with `obs_recall` rather than re-running the command or pasting the whole result.
+- Online Context Compact: use `update_plan` for multi-step work — completed steps become compaction boundaries, so keep plan steps small and real.
+- Evidence-Preserving Reducer: long diagnostic logs get compacted automatically; trust the receipt, `obs_recall` the archived source when a quoted line matters.
+
 ## Learning
 
 Topics vary: random things, or domain-specific inside a project (e.g. `~/Projects/chai`). If I name a project, read its files first and anchor examples to it.

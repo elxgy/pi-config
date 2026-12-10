@@ -1,0 +1,9 @@
+{
+	"$schema": "https://pi.dev/schemas/mcp.schema.json",
+	"mcpServers": {
+		"context7": {
+			"url": "https://mcp.context7.com/mcp",
+			"description": "Up-to-date library docs and code examples from Context7. Call before writing code that uses a library."
+		}
+	}
+}

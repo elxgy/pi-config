@@ -13,7 +13,9 @@
 // (setHeader re-invokes the factory with the live tui); inside tmux the OSC 11
 // paint needs the DCS passthrough wrapper.
 //
-// The MCP adapter and local subagent runner publish status on the extension event bus.
+// MCP status is derived from pi's builtin MCP (mcp.json configs + the tools
+// connected servers register); the local subagent runner publishes status on
+// the extension event bus.
 
 import type {
   AgentSettledEvent,
@@ -203,7 +205,6 @@ function loadShellConfig(path: string, notify: (message: string) => void): Shell
 let shellConfig: ShellConfig = defaultShellConfig();
 let configRevision = 0;
 
-const MCP_STATUS_CHANNEL = "pi-mcp-adapter/status/v1";
 const FLEET_STATUS_CHANNEL = "pengus-subagents:fleet/v1";
 const FLEET_STATUS_LABELS = new Map([
   ["starting", "Starting"],
@@ -211,7 +212,6 @@ const FLEET_STATUS_LABELS = new Map([
   ["stopping", "Stopping"],
 ]);
 
-type McpStatusPayload = { servers?: ReadonlyArray<{ name: unknown; status: unknown }> };
 type FleetStatusPayload = {
   version?: unknown;
   totalActive?: unknown;
@@ -341,7 +341,7 @@ type TodoStateEvent = {
   tasks: TodoTaskRow[];
 };
 
-// pi-mcp-adapter status snapshot, reduced to what the panel shows.
+// One MCP server row for the panel, derived from builtin MCP state below.
 type McpServerRow = {
   name: string;
   status: string;
@@ -358,7 +358,7 @@ type PanelData = {
   totals: Totals;
   git: GitInfo | null;
   todo: TodoCounts | null;
-  mcp: McpServerRow[] | null; // null until pi-mcp-adapter publishes
+  mcp: McpServerRow[] | null; // null until the first derivation
   subagents: string[];
   queue: string[];
   configRevision: number; // bumps on every config load; equality-relevant
@@ -885,6 +885,7 @@ function tintedPanelBg(theme: Theme, ratio: number): string {
 
 const MCP_LABELS: Record<string, string> = {
   connected: "Connected",
+  connecting: "Connecting",
   cached: "Cached",
   "not-connected": "Idle",
   "needs-auth": "Sign in",
@@ -892,6 +893,52 @@ const MCP_LABELS: Record<string, string> = {
   blocked: "Blocked",
   disabled: "Disabled",
 };
+
+// Native MCP status: pi's builtin MCP extension publishes nothing on the event
+// bus, so rows are derived from what an extension can observe — the mcp.json
+// configs (agent dir, then a trusted project replacing same names), extension-
+// registered servers, and the mcp__<server>__* tools a connected server
+// registers. Configured + enabled with no tools reads "connecting" for a grace
+// window, then "failed" until tools appear.
+const MCP_GRACE_MS = 15_000;
+
+// Tool naming replaces every non-alphanumeric/underscore character with "_",
+// so a server name must be keyed the same way to find its tools.
+function sanitizeServerKey(name: string): string {
+  return name.replace(/[^A-Za-z0-9_]/g, "_");
+}
+
+function readMcpConfigured(path: string): Map<string, boolean> {
+  const out = new Map<string, boolean>();
+  let raw: string;
+  try {
+    raw = readFileSync(path, "utf-8");
+  } catch {
+    return out;
+  }
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    const servers = typeof parsed === "object" && parsed !== null
+      ? (parsed as { mcpServers?: unknown }).mcpServers : undefined;
+    if (typeof servers !== "object" || servers === null || Array.isArray(servers)) return out;
+    for (const [name, entry] of Object.entries(servers as Record<string, unknown>)) {
+      const enabled = typeof entry === "object" && entry !== null
+        ? (entry as { enabled?: unknown }).enabled !== false
+        : true;
+      out.set(name, enabled);
+    }
+  } catch {
+    // Malformed file counts as no servers from it.
+  }
+  return out;
+}
+
+function mcpToolCount(toolNames: ReadonlySet<string>, serverName: string): number {
+  const prefix = `mcp__${sanitizeServerKey(serverName)}__`;
+  let count = 0;
+  for (const name of toolNames) if (name.startsWith(prefix)) count += 1;
+  return count;
+}
 
 function buildPanel(
   getTheme: () => Theme | undefined,
@@ -2213,7 +2260,7 @@ export default function pengusShell(pi: ExtensionAPI): void {
   const activeTools = new Set<string>();
   let fleet: string[] = [];
   let fleetTotal = 0;
-  let mcpServers: McpServerRow[] | null = null;
+  const mcpFirstSeen = new Map<string, number>();
   let todoState: TodoStateEvent | undefined;
   let editorBase: EditorFactory | undefined;
   let editorBaseCaptured = false;
@@ -2257,10 +2304,50 @@ export default function pengusShell(pi: ExtensionAPI): void {
     return lastGit;
   };
 
+  const collectMcpRows = (ctx: ExtensionContext): McpServerRow[] => {
+    const configured = readMcpConfigured(join(getAgentDir(), "mcp.json"));
+    if (ctx.isProjectTrusted()) {
+      for (const [name, enabled] of readMcpConfigured(join(ctx.cwd, ".pi", "mcp.json"))) {
+        configured.set(name, enabled);
+      }
+    }
+    try {
+      for (const server of pi.getMcpServers()) {
+        if (configured.has(server.name)) continue;
+        const entry = server.config as { enabled?: unknown } | undefined;
+        configured.set(server.name, entry?.enabled !== false);
+      }
+    } catch {
+      // Registry unavailable: the config files still drive the panel.
+    }
+    const toolNames = new Set<string>();
+    try {
+      for (const tool of pi.getAllTools()) toolNames.add(tool.name);
+    } catch {
+      // Tool list unavailable: servers read as connecting/failed.
+    }
+    const now = Date.now();
+    const rows: McpServerRow[] = [];
+    for (const [name, enabled] of configured) {
+      if (mcpToolCount(toolNames, name) > 0) {
+        mcpFirstSeen.delete(name);
+        rows.push({ name, status: "connected" });
+      } else if (!enabled) {
+        mcpFirstSeen.delete(name);
+        rows.push({ name, status: "disabled" });
+      } else {
+        const first = mcpFirstSeen.get(name) ?? now;
+        mcpFirstSeen.set(name, first);
+        rows.push({ name, status: now - first < MCP_GRACE_MS ? "connecting" : "failed" });
+      }
+    }
+    return rows;
+  };
+
   const refreshSnapshot = (): void => {
     if (lastCtx === undefined) return;
     const next = buildSnapshot(lastCtx, footerData, gitRefreshed(lastCtx.cwd),
-      { mcp: mcpServers, subagents: fleet, configRevision, todoState });
+      { mcp: collectMcpRows(lastCtx), subagents: fleet, configRevision, todoState });
     if (snapshotEquals(snapshot, next)) return;
     snapshot = next;
     nudge();
@@ -2376,7 +2463,7 @@ export default function pengusShell(pi: ExtensionAPI): void {
     activeTools.clear();
     fleet = [];
     fleetTotal = 0;
-    mcpServers = null;
+    mcpFirstSeen.clear();
     todoState = undefined;
     myRoot = undefined;
     innerRoot = undefined;
@@ -2419,16 +2506,10 @@ export default function pengusShell(pi: ExtensionAPI): void {
     refreshSnapshot();
   });
 
-  // pi-mcp-adapter publishes sanitized status snapshots on the shared bus.
-  pi.events.on(MCP_STATUS_CHANNEL, (payload) => {
-    const servers = (payload as McpStatusPayload | undefined)?.servers;
-    mcpServers = Array.isArray(servers)
-      ? servers.flatMap((server) => {
-        if (typeof server?.name !== "string" || typeof server.status !== "string") return [];
-        const name = sanitizeStatus(server.name);
-        return name ? [{ name, status: server.status }] : [];
-      })
-      : null;
+  // Builtin MCP registers no bus channel; refresh rows when extension-
+  // registered servers change, and let the re-assert timer track connects.
+  pi.on("mcp_servers_change", () => {
+    mcpFirstSeen.clear();
     refreshSnapshot();
   });
   pi.events.on(FLEET_STATUS_CHANNEL, (raw) => {

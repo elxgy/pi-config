@@ -1,5 +1,5 @@
 {
-  "lastChangelogVersion": "1.8.0",
+  "lastChangelogVersion": "1.9.0",
   "theme": "kengus",
   "externalEditor": "zeditor --wait",
   "defaultProvider": "basalt-qwen4",
@@ -21,7 +21,6 @@
     "npm:pi-web-access",
     "npm:pi-lens",
     "npm:pi-simplify",
-    "npm:pi-mcp-adapter",
     "git:github.com/NVlabs/SoL-Pi"
   ],
   "enabledModels": [
@@ -40,12 +39,8 @@
   "fullscreenExitOutput": "transcript",
   "fullscreenCopyOnSelect": true,
   "hideThinkingBlock": true,
-  "extensions": [
-    "-builtin:mcp"
-  ],
   "extensionChangelogVersions": {
     "{\"source\":\"npm:pi-web-access\",\"scope\":\"user\"}": "0.48.0",
-    "{\"source\":\"npm:pi-lens\",\"scope\":\"user\"}": "4.6.0",
-    "{\"source\":\"npm:pi-mcp-adapter\",\"scope\":\"user\"}": "7.0.1"
+    "{\"source\":\"npm:pi-lens\",\"scope\":\"user\"}": "4.6.0"
   }
 }
