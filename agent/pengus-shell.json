@@ -9,6 +9,7 @@
     { "id": "cost", "on": true },
     { "id": "git", "on": true },
     { "id": "todo", "on": true },
+    { "id": "lens", "on": true },
     { "id": "mcp", "on": true },
     { "id": "subagents", "on": true },
     { "id": "statuses", "on": true }

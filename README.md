@@ -28,7 +28,7 @@ Requirements: Linux/macOS, Node.js ≥ 22 with npm, `git`.
 | `~/.pi/agent/extensions/vault.ts` | `/vault` knowledge-vault working set: link a vault, create typed "spaces", inject the space's schema + rules per turn |
 | `~/.pi/agent/vault/profiles/*.md` | declarative space profiles (`project`, `study`) — add a domain by writing markdown, no code |
 | `~/.pi/agent/extensions/builtin-tool-renderer.ts` | compact call/result rendering for the built-in tools (`read`, `grep`, `find`, `ls`, `bash`, `edit`, `write`) — same tools, same behavior, nicer output |
-| `~/.pi/agent/extensions/pengus-shell.ts` | Pi shell with a context and activity sidebar, matching composer and transcript cards, copy buttons, compact tool output, and a runtime footer |
+| `~/.pi/agent/extensions/pengus-shell.ts` | Pi shell with a context and activity sidebar, matching composer and transcript cards, copy buttons, compact tool output, a runtime footer, and a **Lens** panel row fed by pi-lens `pi-lens/analysis-complete` bus events (the pi-lens widget is off, so the panel is the view of code health) |
 | `~/.pi/agent/extensions/pengus-questions.ts` | Shell-styled `ask_user_question` picker with options, Markdown previews, and custom answers |
 | `~/.pi/agent/extensions/pengus-todo.ts` | Local `todo` tool with task state saved in the session and surfaced in the shell |
 | `~/.pi/agent/extensions/pengus-subagents.ts` | Local subagent runner with live activity in the shell sidebar |
@@ -38,7 +38,7 @@ Requirements: Linux/macOS, Node.js ≥ 22 with npm, `git`.
 | `~/.pi/agent/mcp.json` | context7 MCP server — pi's **builtin** MCP (no adapter extension); `/mcp` and `pi mcp list` manage it |
 | `~/.pi/agent/sol-pi.json` | SoL-Pi config: all four efficiency mechanisms on, Evidence-Preserving Reducer on `basalt-qwen4/Qwen4-35B-A3B`, `cacheWriteReadRatio: 0` (local server: cache writes cost nothing extra) |
 | `~/.pi/agent/agents/*.md` | subagent profiles (scout, researcher, reviewer, planner, worker) overriding the `pengus-subagents` builtins; all pinned to `basalt-qwen4/Qwen4-35B-A3B` |
-| `~/.pi-lens/config.json` | Enables LSP by default. This checkout also warms TypeScript through `.pi-lens.json`. |
+| `~/.pi-lens/config.json` | Enables LSP by default; diagnostics widget off and LSP footer status hidden (the shell's Lens panel row replaces both). This checkout also warms TypeScript through `.pi-lens.json`. |
 | pi packages | `pi-web-access`, `pi-lens`, `pi-simplify`, `SoL-Pi` |
 
 Re-running is safe: files are overwritten from the repo, your `auth.json` and sessions are never touched. A stale `~/.config/mcp/mcp.json` (retired pi-mcp-adapter location) is backed up once and removed.

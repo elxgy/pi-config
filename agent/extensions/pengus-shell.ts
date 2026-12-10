@@ -91,7 +91,7 @@ const CARD_RIGHT_INSET = 1;
 // ---------------------------------------------------------------- shell config
 
 const PANEL_ROW_IDS = ["session", "model", "context", "tokens", "cost", "git",
-  "todo", "mcp", "subagents", "statuses"] as const;
+  "todo", "lens", "mcp", "subagents", "statuses"] as const;
 type PanelRowId = (typeof PANEL_ROW_IDS)[number];
 const STRIP_SEGMENT_IDS = ["interrupt", "counts", "context", "hints"] as const;
 type StripSegmentId = (typeof STRIP_SEGMENT_IDS)[number];
@@ -347,6 +347,26 @@ type McpServerRow = {
   status: string;
 };
 
+// Lens panel state, reduced from pi-lens's analysis-complete bus event. The
+// pi-lens widget is off (widget.visible:false in the pi-lens global config),
+// so this row is the panel's view of code health.
+type LensTier = "blocker" | "warning" | "info";
+
+type LensFileRow = {
+  path: string;
+  line: number | undefined;
+  tier: LensTier;
+};
+
+type LensState = {
+  blockers: number;
+  warnings: number;
+  infos: number;
+  fixed: number;
+  files: LensFileRow[];
+  more: number;
+};
+
 type PanelData = {
   sessionName: string | undefined;
   repoName: string;
@@ -358,6 +378,7 @@ type PanelData = {
   totals: Totals;
   git: GitInfo | null;
   todo: TodoCounts | null;
+  lens: LensState | null; // null until the first analysis-complete event
   mcp: McpServerRow[] | null; // null until the first derivation
   subagents: string[];
   queue: string[];
@@ -429,7 +450,7 @@ function buildSnapshot(
   ctx: ExtensionContext,
   footerData: ReadonlyFooterDataProvider | undefined,
   git: GitInfo | null,
-  live: { mcp: McpServerRow[] | null; subagents: string[]; configRevision: number; todoState?: TodoStateEvent },
+  live: { mcp: McpServerRow[] | null; subagents: string[]; configRevision: number; todoState?: TodoStateEvent; lens?: LensState },
 ): PanelData {
   const sm = ctx.sessionManager;
   const totals: Totals = {
@@ -467,6 +488,7 @@ function buildSnapshot(
     totals,
     git,
     todo: todoCounts(ctx, live.todoState),
+    lens: live.lens ?? null,
     mcp: live.mcp,
     subagents: live.subagents,
     queue: queueTexts(footerData, ctx),
@@ -499,6 +521,17 @@ function mcpEquals(a: McpServerRow[] | null, b: McpServerRow[] | null): boolean 
     row.name === b[index]?.name && row.status === b[index]?.status);
 }
 
+function lensEquals(a: LensState | null, b: LensState | null): boolean {
+  if (a === null || b === null) return a === b;
+  return a.blockers === b.blockers && a.warnings === b.warnings && a.infos === b.infos
+    && a.fixed === b.fixed && a.more === b.more
+    && a.files.length === b.files.length && a.files.every((file, index) => {
+      const next = b.files[index];
+      return next !== undefined && file.path === next.path
+        && file.line === next.line && file.tier === next.tier;
+    });
+}
+
 function snapshotEquals(a: PanelData | undefined, b: PanelData): boolean {
   if (a === undefined) return false;
   return a.sessionName === b.sessionName && a.repoName === b.repoName
@@ -511,6 +544,7 @@ function snapshotEquals(a: PanelData | undefined, b: PanelData): boolean {
     && a.totals.totalTokens === b.totals.totalTokens
     && a.totals.cost === b.totals.cost
     && gitEquals(a.git, b.git) && todoEquals(a.todo, b.todo)
+    && lensEquals(a.lens, b.lens)
     && mcpEquals(a.mcp, b.mcp)
     && a.subagents.join("\u0000") === b.subagents.join("\u0000")
     && a.queue.join("\u0000") === b.queue.join("\u0000")
@@ -940,6 +974,68 @@ function mcpToolCount(toolNames: ReadonlySet<string>, serverName: string): numbe
   return count;
 }
 
+const LENS_ANALYSIS_CHANNEL = "pi-lens/analysis-complete";
+const LENS_MAX_FILE_ROWS = 3;
+const LENS_TIER_ORDER: readonly LensTier[] = ["blocker", "warning", "info"];
+
+function lensFileRow(entry: unknown, tier: LensTier): LensFileRow | undefined {
+  if (typeof entry !== "object" || entry === null) return undefined;
+  const diagnostic = entry as { filePath?: unknown; displayPath?: unknown; line?: unknown };
+  const raw = typeof diagnostic.displayPath === "string" && diagnostic.displayPath
+    ? diagnostic.displayPath
+    : typeof diagnostic.filePath === "string" ? diagnostic.filePath : "";
+  const path = sanitizeStatus(raw);
+  if (!path) return undefined;
+  return {
+    path,
+    line: typeof diagnostic.line === "number" && Number.isSafeInteger(diagnostic.line)
+      ? diagnostic.line : undefined,
+    tier,
+  };
+}
+
+// The bus events are observational and undocumented: a malformed payload must
+// not break the shell, so the reducer returns undefined and the caller keeps
+// the last good state.
+function reduceLensPayload(raw: unknown): LensState | undefined {
+  if (typeof raw !== "object" || raw === null) return undefined;
+  const event = raw as {
+    version?: unknown; blockers?: unknown; warnings?: unknown;
+    diagnostics?: unknown; fixed?: unknown;
+  };
+  if (event.version !== 1) return undefined;
+  const tierLists: Array<[LensTier, unknown]> = [
+    ["blocker", event.blockers], ["warning", event.warnings], ["info", event.diagnostics],
+  ];
+  const counts: Record<LensTier, number> = { blocker: 0, warning: 0, info: 0 };
+  const byPath = new Map<string, LensFileRow>();
+  for (const [tier, list] of tierLists) {
+    if (!Array.isArray(list)) continue;
+    counts[tier] = list.length;
+    for (const entry of list) {
+      const row = lensFileRow(entry, tier);
+      if (row === undefined) continue;
+      const existing = byPath.get(row.path);
+      // One row per file: keep the worst tier, first line seen.
+      if (existing === undefined
+        || LENS_TIER_ORDER.indexOf(row.tier) < LENS_TIER_ORDER.indexOf(existing.tier)) {
+        byPath.set(row.path, row);
+      }
+    }
+  }
+  const ranked = [...byPath.values()].sort((a, b) =>
+    LENS_TIER_ORDER.indexOf(a.tier) - LENS_TIER_ORDER.indexOf(b.tier)
+    || a.path.localeCompare(b.path));
+  return {
+    blockers: counts.blocker,
+    warnings: counts.warning,
+    infos: counts.info,
+    fixed: Array.isArray(event.fixed) ? event.fixed.length : 0,
+    files: ranked.slice(0, LENS_MAX_FILE_ROWS),
+    more: Math.max(0, ranked.length - LENS_MAX_FILE_ROWS),
+  };
+}
+
 function buildPanel(
   getTheme: () => Theme | undefined,
   getData: () => PanelData | undefined,
@@ -1004,6 +1100,26 @@ function buildPanel(
               return name + " ".repeat(gap) + state;
             })];
           },
+          lens: () => {
+            const lens = data.lens;
+            if (lens === null) return [];
+            const total = lens.blockers + lens.warnings + lens.infos;
+            if (total === 0 && lens.fixed === 0) return [];
+            const summary = [
+              lens.blockers > 0 ? theme.fg("error", `●${lens.blockers} blocking`) : "",
+              lens.warnings > 0 ? theme.fg("warning", `!${lens.warnings} warnings`) : "",
+              lens.infos > 0 ? theme.fg("dim", `${lens.infos} info`) : "",
+              lens.fixed > 0 ? theme.fg("success", `${lens.fixed} fixed`) : "",
+            ].filter((part) => part !== "").join(theme.fg("dim", " · "));
+            const rows = lens.files.map((file) => {
+              const glyph = file.tier === "blocker" ? theme.fg("error", "●")
+                : file.tier === "warning" ? theme.fg("warning", "◐") : theme.fg("dim", "○");
+              const label = file.line !== undefined ? `${file.path}:${file.line}` : file.path;
+              return value(`${glyph} ${truncateToWidth(label, Math.max(1, innerWidth - 2), "…")}`);
+            });
+            if (lens.more > 0) rows.push(value(`+ ${lens.more} more`));
+            return [heading("Lens"), summary, ...rows];
+          },
           subagents: () => data.subagents.length
             ? [heading("Running agents"), ...data.subagents.map((name) => value(`• ${name}`))] : [],
           statuses: () => data.queue.length
@@ -1014,7 +1130,7 @@ function buildPanel(
           if (!entry.on) continue;
           const rows = builders[entry.id]();
           if (rows.length === 0) continue;
-          if (lines.length > 1 && ["context", "git", "todo", "mcp", "subagents", "statuses"].includes(entry.id)) {
+          if (lines.length > 1 && ["context", "git", "todo", "lens", "mcp", "subagents", "statuses"].includes(entry.id)) {
             lines.push("");
           }
           lines.push(...rows);
@@ -2262,6 +2378,7 @@ export default function pengusShell(pi: ExtensionAPI): void {
   let fleetTotal = 0;
   const mcpFirstSeen = new Map<string, number>();
   let todoState: TodoStateEvent | undefined;
+  let lensState: LensState | undefined;
   let editorBase: EditorFactory | undefined;
   let editorBaseCaptured = false;
 
@@ -2347,7 +2464,7 @@ export default function pengusShell(pi: ExtensionAPI): void {
   const refreshSnapshot = (): void => {
     if (lastCtx === undefined) return;
     const next = buildSnapshot(lastCtx, footerData, gitRefreshed(lastCtx.cwd),
-      { mcp: collectMcpRows(lastCtx), subagents: fleet, configRevision, todoState });
+      { mcp: collectMcpRows(lastCtx), subagents: fleet, configRevision, todoState, lens: lensState });
     if (snapshotEquals(snapshot, next)) return;
     snapshot = next;
     nudge();
@@ -2464,6 +2581,7 @@ export default function pengusShell(pi: ExtensionAPI): void {
     fleet = [];
     fleetTotal = 0;
     mcpFirstSeen.clear();
+    lensState = undefined;
     todoState = undefined;
     myRoot = undefined;
     innerRoot = undefined;
@@ -2510,6 +2628,15 @@ export default function pengusShell(pi: ExtensionAPI): void {
   // registered servers change, and let the re-assert timer track connects.
   pi.on("mcp_servers_change", () => {
     mcpFirstSeen.clear();
+    refreshSnapshot();
+  });
+
+  // pi-lens publishes analysis results on the shared bus; its widget is off,
+  // so this row is the panel's view of code health. A malformed payload keeps
+  // the last good state (the reducer returns undefined).
+  pi.events.on(LENS_ANALYSIS_CHANNEL, (payload) => {
+    const reduced = reduceLensPayload(payload);
+    if (reduced !== undefined) lensState = reduced;
     refreshSnapshot();
   });
   pi.events.on(FLEET_STATUS_CHANNEL, (raw) => {

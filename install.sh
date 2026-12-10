@@ -79,7 +79,8 @@ if [ -f "$HOME/.config/mcp/mcp.json" ]; then
 fi
 rm -f "$HOME/.config/mcp/mcp.json"
 
-# Persist the LSP default without overwriting other pi-lens settings.
+# Persist pi-lens defaults (LSP on, widget off, LSP footer status hidden) without
+# overwriting other pi-lens settings.
 lens_config="${PI_LENS_CONFIG_PATH:-$HOME/.pi-lens/config.json}"
 if [ -z "${PI_LENS_CONFIG_PATH:-}" ] && [ -n "${PI_CODING_AGENT_DIR:-}" ] \
     && [ ! -e "$lens_config" ] && [ -f "$AGENT_DIR/extensions/pi-lens.json" ]; then
@@ -92,8 +93,17 @@ import { dirname } from "node:path";
 const [defaultsPath, configPath] = process.argv.slice(2);
 const defaults = JSON.parse(readFileSync(defaultsPath, "utf8"));
 const settings = existsSync(configPath) ? JSON.parse(readFileSync(configPath, "utf8")) : {};
-if (settings.lsp?.enabled !== defaults.lsp.enabled) {
-  settings.lsp = { ...settings.lsp, enabled: defaults.lsp.enabled };
+let dirty = false;
+const ensureSection = (section, key) => {
+  const value = defaults[section]?.[key];
+  if (value === undefined) return;
+  settings[section] ??= {};
+  if (settings[section][key] !== value) { settings[section][key] = value; dirty = true; }
+};
+ensureSection("lsp", "enabled");
+ensureSection("widget", "visible");
+ensureSection("ui", "hideLspStatus");
+if (dirty) {
   mkdirSync(dirname(configPath), { recursive: true });
   writeFileSync(configPath, JSON.stringify(settings, null, 2) + "\n");
 }

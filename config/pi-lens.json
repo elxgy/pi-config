@@ -1,5 +1,5 @@
 {
-  "lsp": {
-    "enabled": true
-  }
+  "lsp": { "enabled": true },
+  "widget": { "visible": false },
+  "ui": { "hideLspStatus": true }
 }
