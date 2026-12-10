@@ -88,6 +88,23 @@ function intensityAt(index: number, front: number, head: number, tail: number): 
   const t = distance < 0 ? 1 + distance / head : 1 - distance / tail;
   return SMOOTHERSTEP(Math.max(0, Math.min(1, t)));
 }
+
+// opencode's tab pulse scaled to the 8-cell strip: fronts in cells, sweep
+// cycle and run envelope (attack in, fade out) in ms, peak accent mix.
+const WAVE_WIDTH = 8;
+const WAVE_HEAD = 1;
+const WAVE_TAIL = 4;
+const WAVE_CYCLE_MS = 2800;
+const WAVE_ATTACK_MS = 450;
+const WAVE_RELEASE_MS = 500;
+const WAVE_TICK_MS = 100;
+const WAVE_PEAK = 0.62;
+const coast = (value: number): number => {
+  const ramp = 0.2;
+  if (value < ramp) return (value * value) / (2 * ramp * (1 - ramp));
+  if (value > 1 - ramp) return 1 - ((1 - value) * (1 - value)) / (2 * ramp * (1 - ramp));
+  return (value - ramp / 2) / (1 - ramp);
+};
 const BAR_WIDTH = 10;
 const PANEL_GAP = 1;
 const COMPOSER_PADDING = 1;
@@ -620,6 +637,7 @@ type StripState = {
   subagents: number;
   tools: number;
   pulsePhase: number;
+  wave: { start: number; end: number };
 };
 
 function buildStrip(
@@ -643,18 +661,33 @@ function buildStrip(
           continue;
         }
         if (entry.id === "interrupt") {
-          if (state.running) {
-            // opencode's tab pulse, glyph-quantized: the front sweeps the row
-            // with a sharp rise and long decay; cells whose intensity rounds
-            // to nothing stay empty, so only the wave is ever visible.
-            const front = (state.pulsePhase % 13) - 3;
-            const glyphs = [" ", "▫", "▪", "■"];
-            const dots = Array.from({ length: 8 }, (_, index) => {
-              const level = intensityAt(index, front, 2, 5);
-              const tier = level <= 0.08 ? 0 : level <= 0.45 ? 1 : level <= 0.8 ? 2 : 3;
-              return theme.fg(tier === 3 ? "accent" : "dim", glyphs[tier]);
-            }).join("");
-            segments.push(dots + " " + theme.fg("text", "esc") + theme.fg("dim", " interrupt"));
+          // opencode's tab pulse: background-tinted cells (same size, brightness
+          // is the intensity), a coast-eased front plus a second front parked
+          // until the first is half done, and a run envelope that attacks in
+          // over 450ms and fades out over 500ms.
+          const now = Date.now();
+          const fading = !state.running && now - state.wave.end < WAVE_RELEASE_MS;
+          if (state.running || fading) {
+            const elapsed = state.running ? now - state.wave.start : state.wave.end - state.wave.start;
+            const level = state.running
+              ? SMOOTHERSTEP(Math.min(1, elapsed / WAVE_ATTACK_MS))
+              : 1 - SMOOTHERSTEP(Math.min(1, (now - state.wave.end) / WAVE_RELEASE_MS));
+            const cycles = elapsed / WAVE_CYCLE_MS;
+            const frontAt = (progress: number): number =>
+              -WAVE_HEAD + coast(progress) * (WAVE_WIDTH - 1 + WAVE_TAIL + WAVE_HEAD);
+            const cells: string[] = [];
+            for (let index = 0; index < WAVE_WIDTH; index++) {
+              let intensity = intensityAt(index, frontAt(cycles % 1), WAVE_HEAD, WAVE_TAIL);
+              if (cycles >= 0.5) {
+                intensity = Math.max(intensity, intensityAt(index, frontAt((cycles + 0.5) % 1), WAVE_HEAD, WAVE_TAIL));
+              }
+              intensity *= level;
+              cells.push(intensity <= 0.02
+                ? " "
+                : backgroundAnsi(mixColors(parseColor(BG), theme.colors.accent, intensity * WAVE_PEAK),
+                    theme.getColorMode()) + " \x1b[0m");
+            }
+            segments.push(cells.join("") + " " + theme.fg("text", "esc") + theme.fg("dim", " interrupt"));
           }
           continue;
         }
@@ -2349,6 +2382,30 @@ export default function pengusShell(pi: ExtensionAPI): void {
   let running = false;
   let pulsePhase = 0;
   let pulseTimer: ReturnType<typeof setInterval> | undefined;
+  let waveStart = 0;
+  let waveEnd = 0;
+  let waveTimer: ReturnType<typeof setInterval> | undefined;
+  const setRunning = (next: boolean): void => {
+    const now = Date.now();
+    if (next && !running) waveStart = now;
+    if (!next && running) waveEnd = now;
+    running = next;
+  };
+  // The sweep needs a faster clock than the 500ms header spinner; it ticks
+  // only while the wave is alive and clears itself through the fade-out.
+  const syncWave = (): void => {
+    if (waveTimer !== undefined || liveTui === undefined) return;
+    if (!running && Date.now() - waveEnd >= WAVE_RELEASE_MS) return;
+    waveTimer = setInterval(() => {
+      if (!running && Date.now() - waveEnd >= WAVE_RELEASE_MS) {
+        clearInterval(waveTimer);
+        waveTimer = undefined;
+        return;
+      }
+      nudge();
+    }, WAVE_TICK_MS);
+    waveTimer.unref();
+  };
   const activeTools = new Set<string>();
   let fleet: FleetRowView[] = [];
   let fleetMore: number | undefined;
@@ -2520,6 +2577,7 @@ export default function pengusShell(pi: ExtensionAPI): void {
         subagents: fleetTotal,
         tools: activeTools.size,
         pulsePhase,
+        wave: { start: waveStart, end: waveEnd },
       }), theme);
     });
     // Accent-boxed editor: wrap whatever editor pi or another extension
@@ -2574,7 +2632,7 @@ export default function pengusShell(pi: ExtensionAPI): void {
       liveTui?.terminal.write(escapeSequence("]111\x1b\\")); // reset bg (OSC 111)
       bgPaintedFor = undefined;
     }
-    running = false;
+    setRunning(false);
     activeTools.clear();
     fleet = [];
     fleetMore = undefined;
@@ -2672,8 +2730,9 @@ export default function pengusShell(pi: ExtensionAPI): void {
   });
 
   pi.on("agent_start", () => {
-    running = true;
+    setRunning(true);
     syncPulse();
+    syncWave();
     nudge();
   });
   pi.on("message_end", (_event, ctx) => {
@@ -2693,14 +2752,14 @@ export default function pengusShell(pi: ExtensionAPI): void {
   pi.on("agent_end", (_event, ctx) => {
     lastCtx = ctx;
     refreshSnapshot();
-    running = false;
+    setRunning(false);
     syncPulse();
     nudge();
   });
   pi.on("agent_settled", (_event, ctx) => {
     lastCtx = ctx;
     refreshSnapshot();
-    running = false;
+    setRunning(false);
     syncPulse();
     nudge();
   });
