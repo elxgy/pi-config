@@ -26,6 +26,7 @@ Keep inline: single-file quick edits, one targeted read/grep, decisions and synt
 Delegation contract:
 - One narrow, self-contained task per child; pick the profile that fits (scout recon, researcher deep-dive, reviewer read-only review, planner design, worker edits).
 - Require evidence in the result: paths, quoted lines, exit codes — bulkier findings go to a file on disk. Conclusions come back to main; raw material stays in the child's context.
+- Name the skill in the child's task when one applies (worktree-handoff for parallel slices, clean-code-testing for implementation/debug, ui-craft for UI, gpg-push-guard before pushes). Children load the agent-dir skills; an explicit name beats description routing.
 - Main verifies cheaply (diff, grep, one test run) instead of re-reading the child's work.
 - When the split is clear, delegate before doing the same discovery or review yourself. Use one `subagent` call with `tasks[]` for two or three independent assignments. Use a foreground batch when you need the results next, or `async: true` when you have useful work to do alongside it.
 - Basalt has four shared Qwen request slots. Each Pi session allows up to three children, so multiple Pi sessions can compete for slots. Subagents start in the current checkout. Run one writing child at a time and avoid parent edits in that checkout until it finishes.
@@ -80,4 +81,5 @@ Design rules (any language): single responsibility, no duplicated structures, av
 5. Big change (multi-file, new dependency, architecture): outline plan first, wait for OK. Recon and research on it may run in child agents; the edits stay sequential — one writer per cwd/worktree. Run `pi-simplify` review after multi-file changes.
 6. No comment excess. Only comment to explain reasoning behind an unusual decision. Code itself should be self-explanatory.
 7. Don't run long servers, migrations, or hardware flashes unless I ask.
-8. Summarize at the end: what changed, how to verify, what to try next.
+8. Skills own the discipline: ui-craft for UI work, clean-code-testing for implementing/debugging/reviewing, gpg-push-guard before any push, worktree-handoff for parallel slices.
+9. Summarize at the end: what changed, how to verify, what to try next.
