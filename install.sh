@@ -62,8 +62,6 @@ cp -R "$TMP/repo/agent/themes/." "$AGENT_DIR/themes/"
 mkdir -p "$AGENT_DIR/extensions"
 # Retired chrome extensions: a stale copy next to the source keeps loading.
 rm -f "$AGENT_DIR/extensions/dashboard.ts" "$AGENT_DIR/extensions/spike-shell.ts"
-cp "$TMP/repo/agent/extensions/mdlive.ts" "$AGENT_DIR/extensions/mdlive.ts"
-cp "$TMP/repo/agent/extensions/vault.ts" "$AGENT_DIR/extensions/vault.ts"
 cp "$TMP/repo/agent/extensions/builtin-tool-renderer.ts" "$AGENT_DIR/extensions/builtin-tool-renderer.ts"
 cp "$TMP/repo/agent/extensions/pengus-shell.ts" "$AGENT_DIR/extensions/pengus-shell.ts"
 cp "$TMP/repo/agent/extensions/pengus-questions.ts" "$AGENT_DIR/extensions/pengus-questions.ts"
@@ -77,9 +75,6 @@ cp -R "$TMP/repo/agent/extensions/pi-basalt-phases" "$AGENT_DIR/extensions/"
 # pi loads every *.ts AND *.js in extensions/ — a stale compiled copy next to
 # the source makes the loader register each tool twice ("Tool ... conflicts").
 rm -f "$AGENT_DIR/extensions"/*.js
-mkdir -p "$AGENT_DIR/vault/profiles"
-rm -rf "$AGENT_DIR/vault/profiles"/*
-cp "$TMP/repo/agent/vault/profiles"/*.md "$AGENT_DIR/vault/profiles/"
 mkdir -p "$AGENT_DIR/skills"
 rm -rf "$AGENT_DIR/skills"/*
 cp -R "$TMP/repo/agent/skills"/. "$AGENT_DIR/skills/"

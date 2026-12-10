@@ -24,9 +24,6 @@ Requirements: Linux/macOS, Node.js ≥ 22 with npm, `git`.
 | `~/.pi/agent/AGENTS.md` | global instructions (learning / researching / coding rules) |
 | `~/.pi/agent/keybindings.json` | custom keybindings (session new/tree/resume, prompt history) |
 | `~/.pi/agent/themes/kengus.json` | active theme — the Kengus palette (your zed theme: Tokyo Night × Kanagawa mix); `pengus.json` (gruvbox pink & mint) ships as a fallback |
-| `~/.pi/agent/extensions/mdlive.ts` | live Markdown mirror of agent output (auto-links in `.learn/` folders) |
-| `~/.pi/agent/extensions/vault.ts` | `/vault` knowledge-vault working set: link a vault, create typed "spaces", inject the space's schema + rules per turn |
-| `~/.pi/agent/vault/profiles/*.md` | declarative space profiles (`project`, `study`) — add a domain by writing markdown, no code |
 | `~/.pi/agent/extensions/builtin-tool-renderer.ts` | compact call/result rendering for the built-in tools (`read`, `grep`, `find`, `ls`, `bash`, `edit`, `write`) — same tools, same behavior, nicer output |
 | `~/.pi/agent/extensions/pengus-shell.ts` | Pi shell with a context and activity sidebar, matching composer and transcript cards, copy buttons, compact tool output, a runtime footer, and a **Lens** panel row fed by pi-lens `pi-lens/analysis-complete` bus events (the pi-lens widget is off, so the panel is the view of code health) |
 | `~/.pi/agent/extensions/pengus-questions.ts` | Shell-styled `ask_user_question` picker with options, Markdown previews, and custom answers |
@@ -65,7 +62,7 @@ Install side effects worth knowing: `pi install` runs npm against a foreign mani
 
 ## Not reproducible (by design)
 
-`auth.json` (secrets), sessions, `mdlive.json` (runtime state), `models-store.json` (cache), trust decisions.
+`auth.json` (secrets), sessions, `models-store.json` (cache), trust decisions.
 
 ## Repo layout
 
@@ -75,10 +72,9 @@ agent/          # dropped into ~/.pi/agent/
   mcp.json  sol-pi.json  pengus-shell.json
   agents/{scout,researcher,reviewer,planner,worker}.md
   themes/{pengus,kengus}.json
-  extensions/{mdlive,vault,builtin-tool-renderer,pengus-shell}.ts
+  extensions/{builtin-tool-renderer,pengus-shell}.ts
   extensions/{pengus-questions,pengus-todo,pengus-subagents}.ts
   extensions/pengus-todo/  extensions/pengus-ui/  extensions/pi-basalt-phases/
-  vault/profiles/{project,study}.md
   skills/{teach,probe,learn-*}
   skills/{ui-craft,gpg-push-guard,worktree-handoff,
           project-setup,clean-code-testing}   # ported from OpenBot

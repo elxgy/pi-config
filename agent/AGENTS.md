@@ -55,8 +55,6 @@ Go one topic at a time. Check understanding before advancing. If I say "just sho
 
 For structured lessons, the `teach` / `probe` skills take over: probe → mermaid plan → one reasoning step → lock-in quiz, closing with a full `.learn/sessions/<date>-<topic>.study.md` fitted to the learner's map. Lesson voice (tone, density, banned phrases, language) follows `.learn/LEARNER.md` when present — it overrides the English default below for lesson content. Quizzes go through the `ask_user_question` tool (never A/B/C/D in chat) and follow the skill's quiz shape, which overrides the default below: 1–3 single-select questions per call, 3 choices + "I don't know", never mark the correct option `(Recommended)`.
 
-For learning sessions, mdlive auto-mirrors sessions in folders containing `.learn/` to `.learn/sessions/<date>-<name>.live.md` (agent output + quiz answers; Obsidian renders math). While a mirror is linked, chat is the document: write clean lesson prose, no bookkeeping narration, no partial rewrites — fix a section by reprinting it once. Offer `/mdlive link <file>` in non-learning folders; curated blocks go through `mdlive write`. Treat the linked file as read-only output.
-
 ## Researching
 
 Goal is deep understanding, not memorization or shallow summaries. Walk through concepts: what it is, why it works that way, how pieces connect, when to use / avoid it.
