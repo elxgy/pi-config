@@ -29,7 +29,6 @@ const MAX_LABEL_LENGTH = 60;
 const MAX_HEADER_LENGTH = 16;
 const RESERVED_LABELS = ["Other", "Type something.", "Next question"] as const;
 const CUSTOM_VALUE = "__pengus_custom_answer__";
-const SUBMIT_VALUE = "__pengus_submit__";
 const NO_INPUT = "(no input)";
 const DECLINE_MESSAGE = "User declined to answer questions";
 const ENVELOPE_PREFIX = "User has answered your questions:";
@@ -512,7 +511,14 @@ function runTuiQuestionnaire(ctx: ExtensionContext, params: Params, open: OpenQu
     }
     return view;
   }, {
-    overlay: false,
+    // Centered modal above the viewport: the questionnaire gets the screen
+    // instead of the compositor dock, and the transcript stays visible.
+    overlay: true,
+    overlayOptions: () => ({
+      width: Math.max(48, Math.min(tui.terminal.columns - 10, 112)),
+      minWidth: 48,
+      margin: 1,
+    }),
     blocked: { kind: "question", message: "Waiting for an answer to a question" },
   }).then((result) => result ?? { answers: [], cancelled: true });
 }
@@ -635,8 +641,11 @@ class QuestionView implements Component {
       ? question.options[Number(selected.value.slice("option:".length))]?.preview
       : undefined;
     if (preview && width >= 88) {
-      const leftWidth = Math.floor((width - 3) * 0.42);
-      const rightWidth = width - leftWidth - 3;
+      // paint() swallows three columns (its indent plus the rail) before the
+      // value, so the composite left│right line must fit width - 6, not width.
+      const splitWidth = width - 6;
+      const leftWidth = Math.floor(splitWidth * 0.42);
+      const rightWidth = splitWidth - leftWidth - 1;
       const listLines = list?.render(leftWidth) ?? [];
       const markdown = new Markdown(preview, 1, 0, this.markdownTheme, {
         color: (text) => this.theme.fg("text", text),
@@ -649,12 +658,12 @@ class QuestionView implements Component {
         rows.push(this.paint(`${left}${this.theme.fg("dim", "│")}${right}`, width));
       }
     } else {
-      rows.push(...(list?.render(width - 6) ?? []).map((line) => this.paint(`  ${line}`, width)));
+      rows.push(...(list?.render(width - 8) ?? []).map((line) => this.paint(`  ${line}`, width)));
       if (preview) rows.push(this.paint("  Preview", width, "caption"));
     }
 
     const note = this.notes.get(this.activeQuestion);
-    if (note) rows.push(this.paint(`  Note saved  ·  ${truncateToWidth(note.replace(/\s+/g, " "), width - 18, "…")}`, width, "caption"));
+    if (note) rows.push(this.paint(`  Note saved  ·  ${truncateToWidth(note.replace(/\s+/g, " "), width - 22, "…")}`, width, "caption"));
     return rows;
   }
 
@@ -856,7 +865,6 @@ class QuestionView implements Component {
     const list = this.lists[this.activeQuestion];
     if (!list) return undefined;
     const question = this.params.questions[this.activeQuestion];
-    const offset = this.activeListOffset;
     const listStart = 4;
     const listEvent = { ...event, x: Math.max(0, event.x - 2), y: event.y - listStart, width: event.width - 4, height: event.height - listStart };
     const result = list.handleMouse(listEvent);
