@@ -8,6 +8,18 @@ AGENT_DIR="${PI_CODING_AGENT_DIR:-$HOME/.pi/agent}"
 
 log() { printf '\033[1;36m[pi-config]\033[0m %s\n' "$*"; }
 
+# pi install prunes the managed release's own node_modules (npm runs against a
+# foreign manifest), so a fresh `pi` launch breaks after the first install.
+# Restore from the release lockfile before every install and once more after.
+restore_release() {
+  local rel
+  rel="$AGENT_DIR/install/releases/$(cat "$AGENT_DIR/install/current-version" 2>/dev/null)"
+  if [ ! -e "$rel/node_modules/@earendil-works/pi-coding-agent" ] && [ -f "$rel/package.json" ]; then
+    log "Restoring pruned release node_modules..."
+    (cd "$rel" && npm install --no-audit --no-fund >/dev/null)
+  fi
+}
+
 # 1. pi itself
 need_node() {
   node -e 'process.exit(process.versions.node.split(".")[0] >= 22 ? 0 : 1)' 2>/dev/null
@@ -117,6 +129,7 @@ JS
 log "Installing pi packages (takes a minute)..."
 while IFS= read -r pkg; do
   [ -z "$pkg" ] && continue
+  restore_release
   pi install "$pkg" || log "WARN: $pkg failed — install it manually later"
 done < <(node -e '
   const fs=require("fs");
@@ -125,13 +138,8 @@ done < <(node -e '
   (j.packages||[]).forEach(x=>console.log(typeof x==="string"?x:x.source));
 ' "$AGENT_DIR/settings.json")
 
-# 5a. pi install can prune the managed release's own node_modules (a package
-#     install runs npm against a foreign manifest). Restore from the lockfile.
-MANAGED_REL="$AGENT_DIR/install/releases/$(cat "$AGENT_DIR/install/current-version" 2>/dev/null)"
-if [ ! -e "$MANAGED_REL/node_modules/@earendil-works/pi-coding-agent" ] && [ -f "$MANAGED_REL/package.json" ]; then
-  log "Restoring pruned release node_modules ($MANAGED_REL)..."
-  (cd "$MANAGED_REL" && npm install --no-audit --no-fund >/dev/null)
-fi
+# 5a. The last install pruned again; leave the release whole.
+restore_release
 
 # 5b. Link the managed runtime packages for tools that resolve imports outside Pi.
 RELEASE_NODE_MODULES="$(ls -d "$AGENT_DIR"/install/releases/*/node_modules 2>/dev/null | sort -V | tail -1 || true)"
