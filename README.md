@@ -37,6 +37,9 @@ Requirements: Linux/macOS, Node.js ≥ 22 with npm, `git`.
 | `~/.pi/agent/skills/*` | teach / probe / learn-profile / learn-verify / learn-visual (one-to-one tutoring skills) |
 | `~/.pi/agent/mcp.json` | context7 MCP server — pi's **builtin** MCP (no adapter extension); `/mcp` and `pi mcp list` manage it |
 | `~/.pi/agent/sol-pi.json` | SoL-Pi config: all four efficiency mechanisms on, Evidence-Preserving Reducer on `basalt-qwen4/Qwen4-35B-A3B`, `cacheWriteReadRatio: 0` (local server: cache writes cost nothing extra) |
+| `~/.pi/agent/models.json` | provider catalog — qwen4 only (inkling removed); the repo copy is the source of truth |
+| `scripts/patch-pi-tui.cjs` | re-applies the pi-tui dist patches on every install (image-compositor gate in the standalone TUI and the CLI bundle) |
+| `scripts/check-pi.mjs` | advisory setup check: default model local + online, subagent extension entries present |
 | `~/.pi/agent/agents/*.md` | subagent profiles (scout, researcher, reviewer, planner, worker) overriding the `pengus-subagents` builtins; all pinned to `basalt-qwen4/Qwen4-35B-A3B` |
 | `~/.pi-lens/config.json` | Enables LSP by default; diagnostics widget off and LSP footer status hidden (the shell's Lens panel row replaces both). This checkout also warms TypeScript through `.pi-lens.json`. |
 | pi packages | `pi-web-access`, `pi-lens`, `pi-simplify`, `SoL-Pi` |
@@ -65,14 +68,16 @@ Re-running is safe: files are overwritten from the repo, your `auth.json` and se
 
 ```text
 agent/          # dropped into ~/.pi/agent/
-  settings.json  AGENTS.md  keybindings.json
-  mcp.json  sol-pi.json
+  settings.json  AGENTS.md  keybindings.json  models.json
+  mcp.json  sol-pi.json  pengus-shell.json
   agents/{scout,researcher,reviewer,planner,worker}.md
   themes/{pengus,kengus}.json
   extensions/{mdlive,vault,builtin-tool-renderer,pengus-shell}.ts
   extensions/{pengus-questions,pengus-todo,pengus-subagents}.ts
+  extensions/pengus-todo/  extensions/pengus-ui/  extensions/pi-basalt-phases/
   vault/profiles/{project,study}.md
   skills/{teach,probe,learn-*}
+scripts/{check-pi.mjs,patch-pi-tui.cjs}
 config/pi-lens.json
 install.sh
 ```

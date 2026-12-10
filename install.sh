@@ -56,6 +56,8 @@ cp "$TMP/repo/agent/extensions/builtin-tool-renderer.ts" "$AGENT_DIR/extensions/
 cp "$TMP/repo/agent/extensions/pengus-shell.ts" "$AGENT_DIR/extensions/pengus-shell.ts"
 cp "$TMP/repo/agent/extensions/pengus-questions.ts" "$AGENT_DIR/extensions/pengus-questions.ts"
 cp "$TMP/repo/agent/extensions/pengus-todo.ts" "$AGENT_DIR/extensions/pengus-todo.ts"
+# cp -R merges; clear first so a repo-side rename/delete leaves no stale file.
+rm -rf "$AGENT_DIR/extensions/pengus-todo" "$AGENT_DIR/extensions/pengus-ui" "$AGENT_DIR/extensions/pi-basalt-phases"
 cp -R "$TMP/repo/agent/extensions/pengus-todo" "$AGENT_DIR/extensions/"
 cp -R "$TMP/repo/agent/extensions/pengus-ui" "$AGENT_DIR/extensions/"
 cp "$TMP/repo/agent/extensions/pengus-subagents.ts" "$AGENT_DIR/extensions/pengus-subagents.ts"

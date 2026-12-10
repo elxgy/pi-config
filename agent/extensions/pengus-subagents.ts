@@ -69,17 +69,17 @@ const BUILTIN_PROFILES: Record<string, Profile> = {
     name: "scout",
     thinking: "low",
     prompt: "Inspect the repository and report the relevant files, behavior, data flow, and risks. Do not edit files.",
-    tools: "read,grep,find,ls",
+    tools: "read,grep,find,ls,symbol_search,read_symbol,read_enclosing",
   },
   researcher: {
     name: "researcher",
     prompt: "Investigate the assigned local code or documentation question. Cite file paths and specific evidence. Do not edit files.",
-    tools: "read,grep,find,ls",
+    tools: "read,grep,find,ls,web_search,fetch_content",
   },
   reviewer: {
     name: "reviewer",
     prompt: "Review the requested code or plan. Report only concrete issues with file paths and evidence. Do not edit files.",
-    tools: "read,grep,find,ls",
+    tools: "read,grep,find,ls,read_symbol,lens_diagnostics",
   },
   planner: {
     name: "planner",
@@ -90,7 +90,7 @@ const BUILTIN_PROFILES: Record<string, Profile> = {
     name: "worker",
     thinking: "medium",
     prompt: "Implement the assigned task in the current repository. Keep changes focused, inspect existing patterns, and report what changed and which checks ran.",
-    tools: "read,write,edit,bash,grep,find,ls",
+    tools: "read,write,edit,bash,grep,find,ls,symbol_search,read_symbol,lens_diagnostics",
   },
   oracle: {
     name: "oracle",
