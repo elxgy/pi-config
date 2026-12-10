@@ -1,5 +1,15 @@
-import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI, Theme } from "@earendil-works/pi-coding-agent";
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
+import {
+  backgroundAnsi,
+  styleTextWithAnsi,
+  truncateToWidth,
+  visibleWidth,
+  wrapTextWithAnsi,
+  type Component,
+  type KeybindingsManager,
+  type TUI,
+} from "@earendil-works/pi-tui";
 import { Type } from "typebox";
 import { spawn, type ChildProcess } from "node:child_process";
 import { randomUUID } from "node:crypto";
@@ -35,7 +45,8 @@ type Profile = {
   thinking?: string;
   replacePrompt?: boolean;
 };
-type FleetRow = Pick<FleetRun, "id" | "agent" | "label" | "task" | "status" | "startedAt">;
+type FleetRow = Pick<FleetRun, "id" | "agent" | "label" | "task" | "status" | "startedAt">
+  & { completedAt?: string };
 export type FleetSnapshot = {
   version: 1;
   runs: FleetRow[];
@@ -122,21 +133,117 @@ export function resolveProfile(name: string, cwd = process.cwd()): Profile | und
   return profileFromFile(name, cwd) ?? BUILTIN_PROFILES[name];
 }
 
+const ACTIVE_STATUSES = new Set(["starting", "running", "stopping"]);
+
 function fleetSnapshot(runs: Iterable<FleetRun>): FleetSnapshot {
-  const active = [...runs].filter((run) => run.status === "starting" || run.status === "running" || run.status === "stopping");
-  const rows = active.slice(-MAX_FLEET_ROWS).map(({ id, agent, label, task, status, startedAt }) => ({
-    id,
-    agent,
-    label: cleanText(label, 80),
-    task: cleanText(task, 160),
-    status,
-    startedAt,
-  }));
-  return { version: 1, runs: rows, totalActive: active.length, omitted: Math.max(0, active.length - rows.length) };
+  const all = [...runs];
+  const active = all.filter((run) => ACTIVE_STATUSES.has(run.status));
+  // Settled runs ride along with their completion time so the shell can fade
+  // them out of the panel 15-30s after they finish instead of blinking off.
+  const settled = all.filter((run) => !ACTIVE_STATUSES.has(run.status) && run.completedAt !== undefined);
+  const toRow = (run: FleetRun) => ({
+    id: run.id,
+    agent: run.agent,
+    label: cleanText(run.label, 80),
+    task: cleanText(run.task, 160),
+    status: ACTIVE_STATUSES.has(run.status) ? run.status : run.error ? "failed" : "completed",
+    startedAt: run.startedAt,
+    ...(run.completedAt !== undefined ? { completedAt: run.completedAt } : {}),
+  });
+  const rows = [...active, ...settled].slice(-MAX_FLEET_ROWS).map(toRow);
+  return { version: 1, runs: rows, totalActive: active.length, omitted: Math.max(0, active.length - active.slice(-MAX_FLEET_ROWS).length) };
 }
 
 export function buildFleetSnapshot(runs: Iterable<FleetRun>): FleetSnapshot {
   return fleetSnapshot(runs);
+}
+
+type FleetViewRun = {
+  id: string;
+  agent: string;
+  label: string;
+  status: string;
+  output?: string;
+};
+
+/** The fleet modal: the same centered-overlay principle as the question view
+ *  — a bordered box listing runs, the selected run's output beneath it. */
+class FleetView implements Component {
+  private selected = 0;
+
+  constructor(
+    private readonly tui: TUI,
+    private readonly theme: Theme,
+    private readonly keybindings: KeybindingsManager,
+    private readonly runs: FleetViewRun[],
+    private readonly done: (result: undefined) => void,
+  ) {}
+
+  private paint(text: string, width: number, selected: boolean): string {
+    const value = selected
+      ? this.theme.fg("accent", this.theme.bold(text))
+      : this.theme.fg("text", text);
+    const inner = Math.max(0, width - 4);
+    const clipped = truncateToWidth(value, inner, "…");
+    const padding = " ".repeat(Math.max(0, inner - visibleWidth(clipped)));
+    const bg = backgroundAnsi(this.theme.colors.userMessageBg, this.theme.getColorMode());
+    return this.theme.fg("borderAccent", "│") + " "
+      + styleTextWithAnsi(clipped + padding, undefined, bg, {})
+      + " " + this.theme.fg("borderAccent", "│");
+  }
+
+  private outputLines(width: number): string[] {
+    const run = this.runs[this.selected];
+    const text = run?.output?.trim();
+    if (!text) return [this.theme.fg("muted", "(no output yet)")];
+    const rows: string[] = [];
+    for (const line of text.split("\n")) {
+      rows.push(...wrapTextWithAnsi(this.theme.fg("muted", line), Math.max(4, width - 6)));
+    }
+    return rows;
+  }
+
+  render(width: number): readonly string[] {
+    const theme = this.theme;
+    const edge = (text: string) => theme.fg("borderAccent", text);
+    const title = ` Subagents (${this.runs.length}) `;
+    const out: string[] = [
+      edge("╭") + theme.fg("text", theme.bold(title))
+        + edge("─".repeat(Math.max(0, width - 2 - title.length))) + edge("╮"),
+    ];
+    this.runs.forEach((run, index) => {
+      const active = run.status === "starting" || run.status === "running" || run.status === "stopping";
+      const glyph = active ? theme.fg("accent", "●")
+        : run.status === "failed" ? theme.fg("warning", "!") : theme.fg("success", "✓");
+      const label = run.label ? ` · ${cleanText(run.label, 48)}` : "";
+      out.push(this.paint(
+        `${index === this.selected ? "→" : " "} ${glyph} ${run.agent} · ${run.status}${label}`,
+        width,
+        index === this.selected,
+      ));
+    });
+    out.push(this.paint("", width, false));
+    const limit = Math.max(3, this.tui.terminal.rows - this.runs.length - 6);
+    out.push(...this.outputLines(width).slice(0, limit).map((line) => this.paint(`  ${line}`, width, false)));
+    out.push(edge("╰") + edge("─".repeat(Math.max(0, width - 2))) + edge("╯"));
+    return out;
+  }
+
+  handleInput(data: string): void {
+    if (this.keybindings.matches(data, "tui.select.up") || data === "k") {
+      this.selected = Math.max(0, this.selected - 1);
+    } else if (this.keybindings.matches(data, "tui.select.down") || data === "j") {
+      this.selected = Math.min(this.runs.length - 1, this.selected + 1);
+    } else if (this.keybindings.matches(data, "tui.select.cancel") || data === "q") {
+      this.done(undefined);
+      return;
+    } else {
+      return;
+    }
+    this.tui.requestRender();
+  }
+
+  invalidate(): void {}
 }
 
 function assistantText(message: unknown): string {
@@ -241,8 +348,10 @@ export function createJsonOutputParser(onRecord: (record: { type?: unknown; mess
 function publish(
   pi: ExtensionAPI,
   runs: Map<string, FleetRun>,
+  history?: Map<string, FleetRun>,
 ): void {
-  pi.events.emit(FLEET_EVENT, fleetSnapshot(runs.values()));
+  const source = history ? [...runs.values(), ...history.values()] : runs.values();
+  pi.events.emit(FLEET_EVENT, fleetSnapshot(source));
 }
 
 function emitLifecycle(pi: ExtensionAPI, run: FleetRun, status: "started" | "completed" | "failed" | "cancelled"): void {
@@ -262,7 +371,7 @@ function settleRun(pi: ExtensionAPI, runs: Map<string, FleetRun>, history: Map<s
     history.delete(oldest);
   }
   emitLifecycle(pi, run, cancelled ? "cancelled" : run.error ? "failed" : "completed");
-  publish(pi, runs);
+  publish(pi, runs, history);
 }
 
 export default function pengusSubagents(pi: ExtensionAPI): void {
@@ -273,7 +382,7 @@ export default function pengusSubagents(pi: ExtensionAPI): void {
   let currentSessionId: string | undefined;
 
   const setStatus = (): void => {
-    publish(pi, runs);
+    publish(pi, runs, history);
   };
 
   const stopRun = (run: FleetRun): void => {
@@ -406,13 +515,13 @@ export default function pengusSubagents(pi: ExtensionAPI): void {
 
   pi.on("session_start", (_event, ctx) => {
     currentSessionId = ctx.sessionManager.getSessionId();
-    publish(pi, runs);
+    publish(pi, runs, history);
   });
 
   pi.on("session_shutdown", () => {
     for (const run of runs.values()) stopRun(run);
     runs.clear();
-    publish(pi, runs);
+    publish(pi, runs, history);
     currentSessionId = undefined;
   });
 
@@ -466,7 +575,7 @@ export default function pengusSubagents(pi: ExtensionAPI): void {
         emitLifecycle(pi, run, "started");
         return { run, profile: task.profile };
       });
-      publish(pi, runs);
+      publish(pi, runs, history);
       const ctxModel = ctx.model ? { provider: ctx.model.provider, id: ctx.model.id } : undefined;
       const thinking = String(ctx.thinkingLevel ?? "medium");
       const executeRun = async (run: FleetRun, profile: Profile, childSignal: AbortSignal | undefined): Promise<FleetRun> => {
@@ -517,9 +626,9 @@ export default function pengusSubagents(pi: ExtensionAPI): void {
   pi.registerCommand("subagents", {
     description: "Show active local subagent runs",
     handler: (_args, ctx) => {
-      const active = [...runs.values()];
-      const text = active.length
-        ? active.map((run) => `${run.id}  ${run.agent}  ${run.status}  ${cleanText(run.label, 96)}`).join("\n")
+      const snapshot = fleetSnapshot([...runs.values(), ...history.values()]);
+      const text = snapshot.runs.length
+        ? snapshot.runs.map((run) => `${run.id}  ${run.agent}  ${run.status}  ${cleanText(run.label, 96)}`).join("\n")
         : "No local subagent runs are active.";
       ctx.ui.notify(text, "info");
     },
@@ -536,6 +645,35 @@ export default function pengusSubagents(pi: ExtensionAPI): void {
       }
       for (const run of selected) stopRun(run);
       ctx.ui.notify(`Stopping ${selected.length} subagent run(s).`, "info");
+    },
+  });
+
+  pi.registerCommand("agents", {
+    description: "Open the subagent fleet modal: list runs and view their output",
+    handler: (_args, ctx) => {
+      let fleetTui: TUI | undefined;
+      const toView = (run: FleetRun, status: string): FleetViewRun => ({
+        id: run.id,
+        agent: run.agent,
+        label: run.label,
+        status,
+        ...(run.output !== undefined ? { output: run.output } : {}),
+      });
+      const rows = [
+        ...[...runs.values()].map((run) => toView(run, run.status)),
+        ...[...history.values()].map((run) => toView(run, run.error ? "failed" : "completed")),
+      ];
+      void ctx.ui.custom((tui, theme, keybindings, done) => {
+        fleetTui = tui;
+        return new FleetView(tui, theme, keybindings, rows, done);
+      }, {
+        overlay: true,
+        overlayOptions: () => ({
+          width: Math.max(64, Math.min((fleetTui?.terminal.columns ?? 100) - 6, 120)),
+          minWidth: 64,
+          margin: 1,
+        }),
+      });
     },
   });
 

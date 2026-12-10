@@ -36,7 +36,7 @@ import type {
   TurnStartEvent,
 } from "@earendil-works/pi-coding-agent";
 import {
-  copyToClipboard, CustomEditor, getAgentDir, UserMessageComponent,
+  copyToClipboard, CustomEditor, getAgentDir, ToolExecutionComponent, UserMessageComponent,
 } from "@earendil-works/pi-coding-agent";
 import type { MarkdownTransformContext } from "@earendil-works/pi-coding-agent";
 import type { AssistantMessage, Usage } from "@earendil-works/pi-ai";
@@ -207,16 +207,32 @@ let shellConfig: ShellConfig = defaultShellConfig();
 let configRevision = 0;
 
 const FLEET_STATUS_CHANNEL = "pengus-subagents:fleet/v1";
-const FLEET_STATUS_LABELS = new Map([
-  ["starting", "Starting"],
-  ["running", "Running"],
-  ["stopping", "Stopping"],
-]);
+const FLEET_STATUSES = new Set(["starting", "running", "stopping", "completed", "failed"]);
+// Completed runs leave the panel this long after they settle (15-30s window).
+const FLEET_FADE_MS = 20_000;
+
+type FleetRowView = {
+  id: string;
+  agent: string;
+  task: string;
+  status: "starting" | "running" | "stopping" | "completed" | "failed";
+  completedAt?: number;
+};
+
+const fleetFresh = (run: FleetRowView): boolean =>
+  run.status === "starting" || run.status === "running" || run.status === "stopping"
+  || (run.completedAt !== undefined && Date.now() - run.completedAt < FLEET_FADE_MS);
 
 type FleetStatusPayload = {
   version?: unknown;
   totalActive?: unknown;
-  runs?: ReadonlyArray<{ agent?: unknown; task?: unknown; status?: unknown }>;
+  runs?: ReadonlyArray<{
+    id?: unknown;
+    agent?: unknown;
+    task?: unknown;
+    status?: unknown;
+    completedAt?: unknown;
+  }>;
 };
 
 // Nerd Font glyphs (open-tui "nerd" icon mode).
@@ -381,7 +397,8 @@ type PanelData = {
   todo: TodoCounts | null;
   lens: LensState | null; // null until the first analysis-complete event
   mcp: McpServerRow[] | null; // null until the first derivation
-  subagents: string[];
+  subagents: FleetRowView[];
+  fleetMore?: number;
   queue: string[];
   configRevision: number; // bumps on every config load; equality-relevant
 };
@@ -451,7 +468,7 @@ function buildSnapshot(
   ctx: ExtensionContext,
   footerData: ReadonlyFooterDataProvider | undefined,
   git: GitInfo | null,
-  live: { mcp: McpServerRow[] | null; subagents: string[]; configRevision: number; todoState?: TodoStateEvent; lens?: LensState },
+  live: { mcp: McpServerRow[] | null; subagents: FleetRowView[]; fleetMore?: number; configRevision: number; todoState?: TodoStateEvent; lens?: LensState },
 ): PanelData {
   const sm = ctx.sessionManager;
   const totals: Totals = {
@@ -492,6 +509,7 @@ function buildSnapshot(
     lens: live.lens ?? null,
     mcp: live.mcp,
     subagents: live.subagents,
+    fleetMore: live.fleetMore,
     queue: queueTexts(footerData, ctx),
     configRevision: live.configRevision,
   };
@@ -547,7 +565,9 @@ function snapshotEquals(a: PanelData | undefined, b: PanelData): boolean {
     && gitEquals(a.git, b.git) && todoEquals(a.todo, b.todo)
     && lensEquals(a.lens, b.lens)
     && mcpEquals(a.mcp, b.mcp)
-    && a.subagents.join("\u0000") === b.subagents.join("\u0000")
+    && a.subagents.map((run) => `${run.id}:${run.status}:${run.completedAt ?? ""}`).join("\u0000")
+      === b.subagents.map((run) => `${run.id}:${run.status}:${run.completedAt ?? ""}`).join("\u0000")
+    && a.fleetMore === b.fleetMore
     && a.queue.join("\u0000") === b.queue.join("\u0000")
     && a.configRevision === b.configRevision;
 }
@@ -556,6 +576,16 @@ function snapshotEquals(a: PanelData | undefined, b: PanelData): boolean {
 
 // Braille frames cycled by the pulse timer's phase while a turn runs.
 const SPINNER_FRAMES = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧"];
+
+function fleetLine(run: FleetRowView, theme: Theme, phase: number): string {
+  const active = run.status === "starting" || run.status === "running" || run.status === "stopping";
+  const glyph = active ? theme.fg("accent", SPINNER_FRAMES[phase % SPINNER_FRAMES.length])
+    : run.status === "failed" ? theme.fg("warning", GLYPHS.stall)
+    : theme.fg("success", GLYPHS.done);
+  const status = active ? run.status : run.status === "failed" ? "failed" : "done";
+  const task = run.task ? ` · ${truncateToWidth(run.task, 20, "…")}` : "";
+  return `${glyph} ${run.agent} · ${status}${task}`;
+}
 
 function buildHeader(
   theme: Theme,
@@ -1051,6 +1081,7 @@ function buildPanel(
   getTheme: () => Theme | undefined,
   getData: () => PanelData | undefined,
   getHeight: () => number,
+  getPhase: () => number,
 ): Component {
   return {
     render(width: number): string[] {
@@ -1135,7 +1166,10 @@ function buildPanel(
             return [heading("Lens"), summary, ...rows];
           },
           subagents: () => data.subagents.length
-            ? [heading("Running agents"), ...data.subagents.map((name) => value(`• ${name}`))] : [],
+            ? [heading("Subagents"),
+              ...data.subagents.map((run) => value(fleetLine(run, theme, getPhase()))),
+              ...(data.fleetMore ? [value(theme.fg("dim", `+${data.fleetMore} more`))] : [])]
+            : [],
           statuses: () => data.queue.length
             ? [heading("Activity"), ...data.queue.flatMap((status) =>
               wrapTextWithAnsi(value(status), innerWidth))] : [],
@@ -1720,6 +1754,11 @@ function patch<T extends object, K extends keyof T>(target: T, key: K, value: T[
   };
 }
 
+type ToolRenderInternals = {
+  result?: { isError?: boolean };
+  render(width: number): string[];
+};
+
 function installCopyButtons(options: {
   getTui: () => TUI | undefined;
   getTheme: () => Theme;
@@ -1969,6 +2008,25 @@ function installCopyButtons(options: {
       const region = userRegions.get(this)?.region;
       return handleCopyMouse(this, region ? [region] : [], event, copy) ?? originalUserMouse?.call(this, event);
     }),
+    // ToolExecution appends its image rows outside every card fill: the blank
+    // separator, the spacer and the image placeholder rows land on the terminal
+    // background and read as holes in the tinted cards. Fill them with the
+    // same bg the card uses for its current status.
+    (function () {
+      // SAFETY: pi's own prototype — `result` is the only field the fill reads,
+      // and render() is the documented component entry point.
+      const toolProto = ToolExecutionComponent.prototype as unknown as ToolRenderInternals;
+      const originalToolRender = toolProto.render;
+      return patch(toolProto, "render", function (this: ToolRenderInternals, width: number): string[] {
+        const lines = originalToolRender.call(this, width);
+        if (!active()) return lines;
+        const toolTheme = options.getTheme();
+        const bg = this.result === undefined ? "toolPendingBg"
+          : this.result.isError ? "toolErrorBg" : "toolSuccessBg";
+        const bgAnsi = backgroundAnsi(toolTheme.colors[bg], toolTheme.getColorMode());
+        return lines.map((line) => line === "" ? fillRow(line, bgAnsi, width) : line);
+      });
+    })(),
   ];
   markdownProto[PATCH_KEY] = true;
   refresh();
@@ -2524,7 +2582,8 @@ export default function pengusShell(pi: ExtensionAPI): void {
   let pulsePhase = 0;
   let pulseTimer: ReturnType<typeof setInterval> | undefined;
   const activeTools = new Set<string>();
-  let fleet: string[] = [];
+  let fleet: FleetRowView[] = [];
+  let fleetMore: number | undefined;
   let fleetTotal = 0;
   const mcpFirstSeen = new Map<string, number>();
   let todoState: TodoStateEvent | undefined;
@@ -2619,7 +2678,7 @@ export default function pengusShell(pi: ExtensionAPI): void {
   const refreshSnapshot = (): void => {
     if (lastCtx === undefined) return;
     const next = buildSnapshot(lastCtx, footerData, gitRefreshed(lastCtx.cwd),
-      { mcp: collectMcpRows(lastCtx), subagents: fleet, configRevision, todoState, lens: lensState });
+      { mcp: collectMcpRows(lastCtx), subagents: fleet.filter(fleetFresh), fleetMore, configRevision, todoState, lens: lensState });
     if (snapshotEquals(snapshot, next)) return;
     snapshot = next;
     nudge();
@@ -2663,7 +2722,7 @@ export default function pengusShell(pi: ExtensionAPI): void {
     myRoot = new HStack([
       { component: root, basis: 0, grow: 1, shrink: 1, minSize: 1 },
       {
-        component: buildPanel(() => liveTheme ?? theme, () => snapshot, () => tui.terminal.rows),
+        component: buildPanel(() => liveTheme ?? theme, () => snapshot, () => tui.terminal.rows, () => pulsePhase),
         basis: shellConfig.panelWidth,
         grow: 0,
         shrink: 0,
@@ -2829,20 +2888,33 @@ export default function pengusShell(pi: ExtensionAPI): void {
   pi.events.on(FLEET_STATUS_CHANNEL, (raw) => {
     const update = raw as FleetStatusPayload | undefined;
     if (update?.version !== 1 || !Array.isArray(update.runs)) return;
-    fleet = update.runs.slice(0, 4).flatMap((run) => {
-      if (typeof run?.agent !== "string" || typeof run.status !== "string") return [];
-      const status = FLEET_STATUS_LABELS.get(run.status);
-      if (!status) return [];
+    const rows: FleetRowView[] = [];
+    for (const run of update.runs.slice(0, 8)) {
+      if (typeof run?.agent !== "string" || typeof run.status !== "string") continue;
       const agent = sanitizeStatus(run.agent);
-      if (!agent) return [];
-      const task = typeof run.task === "string" ? sanitizeStatus(run.task) : "";
-      return [`${agent} · ${status}${task ? ` · ${task}` : ""}`];
-    });
-    fleetTotal = typeof update.totalActive === "number" && Number.isSafeInteger(update.totalActive)
-      ? Math.max(fleet.length, update.totalActive) : fleet.length;
-    if (fleetTotal > fleet.length) fleet.push(`+${fleetTotal - fleet.length} more`);
+      if (!agent || !FLEET_STATUSES.has(run.status)) continue;
+      const completedAt = typeof run.completedAt === "string" ? Date.parse(run.completedAt) : NaN;
+      rows.push({
+        id: typeof run.id === "string" ? run.id : `row-${rows.length}`,
+        agent,
+        task: typeof run.task === "string" ? sanitizeStatus(run.task) : "",
+        status: run.status as FleetRowView["status"],
+        ...(Number.isFinite(completedAt) ? { completedAt } : {}),
+      });
+    }
+    fleet = rows;
+    fleetMore = typeof update.totalActive === "number" && Number.isSafeInteger(update.totalActive)
+      ? Math.max(0, update.totalActive - rows.length) || undefined
+      : undefined;
+    fleetTotal = rows.length + (fleetMore ?? 0);
     refreshSnapshot();
     nudge();
+    // The panel spinner animates off the pulse phase; keep it spinning while
+    // children work even if the main agent itself is idle.
+    const anyActive = rows.some((run) =>
+      run.status === "starting" || run.status === "running" || run.status === "stopping");
+    if (anyActive) startPulse();
+    else if (!running) stopPulse();
   });
 
   pi.on("agent_start", (event) => {
