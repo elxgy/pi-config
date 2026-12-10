@@ -47,8 +47,10 @@ import {
   Box,
   compositeTuiLine,
   getCapabilities,
+  getCellDimensions,
   getImageDimensions,
   HStack,
+  Image,
   imageFallback,
   Markdown,
   mixColors,
@@ -1764,6 +1766,14 @@ type ToolRenderInternals = {
   render(width: number): string[];
 };
 
+type ImageRenderInternals = {
+  dimensions?: { widthPx: number; heightPx: number };
+  options: { maxWidthCells?: number };
+  cachedLines?: string[];
+  cachedWidth?: number;
+  render(width: number): string[];
+};
+
 function installCopyButtons(options: {
   getTui: () => TUI | undefined;
   getTheme: () => Theme;
@@ -2034,6 +2044,29 @@ function installCopyButtons(options: {
         // (the image case); untinted cards keep their blanks transparent.
         const tinted = bgAnsi !== "" && lines.some((line) => line !== "" && line.includes(bgAnsi));
         return lines.map((line) => line === "" && tinted ? fillRow(line, bgAnsi, width) : line);
+      });
+    })(),
+    // Kitty upscales an image to fill the requested cell width; a small
+    // clipboard crop stretched to the transcript column reads as huge text.
+    // Cap every render at the image's natural cell width instead.
+    (function () {
+      // SAFETY: pi's own component prototype — dimensions/options/cachedLines
+      // are the fields render() itself reads and writes.
+      const imageProto = Image.prototype as unknown as ImageRenderInternals;
+      const originalImageRender = imageProto.render;
+      return patch(imageProto, "render", function (this: ImageRenderInternals, width: number): string[] {
+        const dims = this.dimensions;
+        if (dims !== undefined && dims.widthPx > 0) {
+          const natural = Math.ceil(dims.widthPx / getCellDimensions().widthPx);
+          if (natural < width - 2) {
+            const options = this.options;
+            if (options.maxWidthCells === undefined || options.maxWidthCells > natural) {
+              this.cachedLines = undefined;
+              options.maxWidthCells = natural;
+            }
+          }
+        }
+        return originalImageRender.call(this, width);
       });
     })(),
   ];
