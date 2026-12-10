@@ -79,6 +79,15 @@ const BG = "#16161D"; // kengus bg
 const REASSERT_MS = 1500;
 const GIT_REFRESH_MS = 2000;
 const PULSE_MS = 500; // header spinner cadence
+
+// opencode's tab-pulse intensity: a moving front with a sharper smootherstep
+// rise (head) than decay (tail); distance = front - index, both sides clamped.
+const SMOOTHERSTEP = (value: number) => value * value * value * (value * (value * 6 - 15) + 10);
+function intensityAt(index: number, front: number, head: number, tail: number): number {
+  const distance = front - index;
+  const t = distance < 0 ? 1 + distance / head : 1 - distance / tail;
+  return SMOOTHERSTEP(Math.max(0, Math.min(1, t)));
+}
 const BAR_WIDTH = 10;
 const PANEL_GAP = 1;
 const COMPOSER_PADDING = 1;
@@ -635,13 +644,15 @@ function buildStrip(
         }
         if (entry.id === "interrupt") {
           if (state.running) {
-            // opencode's grow-shrink as a traveling comet: one accent peak
-            // with a shrinking ramp on each side; the rest of the row stays
-            // blank so only one square group is visible at a time.
-            const COMET = ["■", "▪", "▫", " ", " ", " ", "▫", "▪"];
+            // opencode's tab pulse, glyph-quantized: the front sweeps the row
+            // with a sharp rise and long decay; cells whose intensity rounds
+            // to nothing stay empty, so only the wave is ever visible.
+            const front = (state.pulsePhase % 13) - 3;
+            const glyphs = [" ", "▫", "▪", "■"];
             const dots = Array.from({ length: 8 }, (_, index) => {
-              const ahead = (((index - state.pulsePhase) % 8) + 8) % 8;
-              return theme.fg(ahead === 0 ? "accent" : "dim", COMET[ahead]);
+              const level = intensityAt(index, front, 2, 5);
+              const tier = level <= 0.08 ? 0 : level <= 0.45 ? 1 : level <= 0.8 ? 2 : 3;
+              return theme.fg(tier === 3 ? "accent" : "dim", glyphs[tier]);
             }).join("");
             segments.push(dots + " " + theme.fg("text", "esc") + theme.fg("dim", " interrupt"));
           }
