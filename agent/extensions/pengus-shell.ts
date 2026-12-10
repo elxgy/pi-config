@@ -84,8 +84,8 @@ const GIT_REFRESH_MS = 2000;
 const PULSE_MS = 500; // header spinner cadence
 const BAR_WIDTH = 10;
 const PANEL_GAP = 1;
-const COMPOSER_PADDING = 3;
-const CARD_LEFT_INSET = 2;
+const COMPOSER_PADDING = 1;
+const CARD_LEFT_INSET = 0;
 const CARD_RIGHT_INSET = 1;
 
 // ---------------------------------------------------------------- shell config
@@ -693,9 +693,38 @@ class ShellEditor extends CustomEditor {
   }
 }
 
+// Clipboard pastes land in the editor as a bare /tmp/pi-clipboard-*.png path.
+// Display-only chip: submit still sends the path, so the model reads the file.
+const CLIPBOARD_IMAGE_PATH = /\/[^\s]*pi-clipboard-[0-9a-f-]+\.(?:png|jpe?g|webp|gif)/i;
+const imageChipCache = new Map<string, string>();
+function imageChip(filePath: string): string {
+  const cached = imageChipCache.get(filePath);
+  if (cached !== undefined) return cached;
+  let chip = `🖼 ${basename(filePath)}`;
+  try {
+    const head = readFileSync(filePath).subarray(0, 24);
+    if (head.length >= 24 && head[0] === 0x89 && head.subarray(1, 4).toString("ascii") === "PNG") {
+      const width = head.readUInt32BE(16);
+      const height = head.readUInt32BE(20);
+      if (width > 0 && height > 0) chip += ` (${width}×${height})`;
+    }
+  } catch {
+    // Unreadable or truncated file: chip without dimensions.
+  }
+  imageChipCache.set(filePath, chip);
+  return chip;
+}
+function chipifyImages(line: string): string {
+  return CLIPBOARD_IMAGE_PATH.test(line)
+    ? line.replace(CLIPBOARD_IMAGE_PATH, (match) => imageChip(match))
+    : line;
+}
+
 function boxedEditor(inner: EditorComponent, getTheme: () => Theme, getTintRatio: () => number): EditorComponent {
   const innerFields = inner as EditorFieldBag;
-  // Inset the text one cell inside the fill. Pi uses the same padding for cursor and mouse placement.
+  // Flush cards: the accent bar takes column 0 and the text starts at column 1,
+  // the same column transcript prose uses. Pi uses the same padding for cursor
+  // and mouse placement.
   innerFields.setPaddingX?.(COMPOSER_PADDING);
   // pi repaints the editor's top/bottom rules with the thinking-level border
   // colour on every level change; the card grammar has no rules, so own the
@@ -716,7 +745,7 @@ function boxedEditor(inner: EditorComponent, getTheme: () => Theme, getTintRatio
     render(width: number): string[] {
       const theme = getTheme();
       ({ leftInset, contentWidth } = cardGeometry(width));
-      const lines = inner.render(contentWidth);
+      const lines = inner.render(contentWidth).map(chipifyImages);
       inputRows = lines.map((_, index) => index);
       if (width < 5) return lines;
 
@@ -1882,7 +1911,7 @@ function installCopyButtons(options: {
       if (!installed) return originalUserRender.call(this, width);
       const pad = typeof this.outputPad === "number" ? this.outputPad : 1;
       const { leftInset, contentWidth } = cardGeometry(width, options.getTranscriptGutter());
-      const beforeBody = Math.max(1, COMPOSER_PADDING - pad);
+      const beforeBody = Math.max(0, COMPOSER_PADDING - pad);
       const bodyWidth = contentWidth - beforeBody;
       if (!active() || bodyWidth < 2) {
         cancelStalePress(this, []);
@@ -1904,7 +1933,7 @@ function installCopyButtons(options: {
       const col = leftInset + buttonColumn;
       const card = (line: string, button?: string): string => {
         const [zone, body] = liftZone(line);
-        const insetBody = " ".repeat(beforeBody) + body.split(nativeBg).join(tint);
+        const insetBody = " ".repeat(beforeBody) + chipifyImages(body).split(nativeBg).join(tint);
         const content = button === undefined ? insetBody
           : compositeTuiLine(insetBody, button, buttonColumn, LABEL.length, contentWidth);
         return zone + paintCardRow(content, theme, tint, leftInset, contentWidth);
