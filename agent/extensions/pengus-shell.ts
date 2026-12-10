@@ -1,8 +1,10 @@
 // pengus-shell — the pi chrome: kengus background paint, a live side panel
-// (session, model + thinking, context bar, tokens, cost, git, todo, statuses),
-// a slim header and a blank footer. Ports pi-open-tui's good parts: the
-// telemetry notify on agent_settled, the copy buttons, and the compact tool
-// view for NON-builtin (extension/MCP) tools — builtins stay with
+// (session, model + thinking, context bar, tokens, cost, git, todo, MCP
+// servers, running subagents, statuses), a slim header and an opencode-style
+// footer strip (interrupt state, counts, context, model, cost, git, key hints)
+// with accent-bordered user message and editor boxes. Ports pi-open-tui's good
+// parts: the telemetry notify on agent_settled, the copy buttons, and the
+// compact tool view for NON-builtin (extension/MCP) tools — builtins stay with
 // builtin-tool-renderer.ts.
 //
 // Layout surgery: the core fullscreen layout root (VStack [transcript, dock])
@@ -10,10 +12,15 @@
 // the root without re-running factories, so the wrap is re-asserted on a timer
 // (setHeader re-invokes the factory with the live tui); inside tmux the OSC 11
 // paint needs the DCS passthrough wrapper.
+//
+// Live sections read other extensions through the shared pi.events bus:
+// pi-mcp-adapter publishes status snapshots, pi-subagents announces runs
+// (subagent:async-* plus the foreground task:subagent:lifecycle).
 
 import type {
   AgentSettledEvent,
   AgentStartEvent,
+  EditorFactory,
   ExtensionAPI,
   ExtensionContext,
   MessageEndEvent,
@@ -28,7 +35,7 @@ import type {
   TurnEndEvent,
   TurnStartEvent,
 } from "@earendil-works/pi-coding-agent";
-import { copyToClipboard, UserMessageComponent } from "@earendil-works/pi-coding-agent";
+import { copyToClipboard, CustomEditor, UserMessageComponent } from "@earendil-works/pi-coding-agent";
 import type { MarkdownTransformContext } from "@earendil-works/pi-coding-agent";
 import type { AssistantMessage, Usage } from "@earendil-works/pi-ai";
 import { replayFromBranch } from "@juicesharp/rpiv-todo/state/replay.ts";
@@ -49,6 +56,7 @@ import {
   visibleWidth,
   wrapTextWithAnsi,
   type Component,
+  type EditorComponent,
   type MarkdownTheme,
   type Token,
   type TUI,
@@ -61,15 +69,26 @@ import { homedir } from "node:os";
 import { basename, isAbsolute, relative, sep } from "node:path";
 
 const BG = "#16161D"; // kengus bg
-const PANEL_WIDTH = 30;
-const MIN_WIDTH_FOR_PANEL = 90;
+const PANEL_WIDTH = 34;
+const MIN_WIDTH_FOR_PANEL = 94; // panel + 60 columns of main column
 const REASSERT_MS = 1500;
 const GIT_REFRESH_MS = 2000;
+const PULSE_MS = 500; // footer strip interrupt-state pulse
+const PULSE_DOTS = 8;
 // The layout slices the panel to the frame, so a full-height column renders
 // content plus filler rows on every line.
 const PANEL_FILLER_LINES = 80;
-const LABEL_WIDTH = 8; // widest row label ("STATUSES")
+const LABEL_WIDTH = 9; // widest row label ("SUBAGENTS")
 const BAR_WIDTH = 10;
+
+// Shared-bus channels: pi-mcp-adapter status snapshots and pi-subagents runs.
+const MCP_STATUS_CHANNEL = "pi-mcp-adapter/status/v1";
+const SUBAGENT_STARTED_CHANNEL = "subagent:async-started";
+const SUBAGENT_COMPLETE_CHANNEL = "subagent:async-complete";
+const SUBAGENT_LIFECYCLE_CHANNEL = "task:subagent:lifecycle";
+
+type McpStatusPayload = { servers?: ReadonlyArray<{ name: unknown; status: unknown }> };
+type SubagentEventPayload = { id?: unknown; agent?: unknown; description?: unknown; status?: unknown };
 
 // Nerd Font glyphs (open-tui "nerd" icon mode).
 const GLYPHS = {
@@ -173,6 +192,12 @@ type TodoCounts = {
   completed: number;
 };
 
+// pi-mcp-adapter status snapshot, reduced to what the panel shows.
+type McpServerRow = {
+  name: string;
+  status: string;
+};
+
 type PanelData = {
   sessionName: string | undefined;
   repoName: string;
@@ -184,6 +209,8 @@ type PanelData = {
   totals: Totals;
   git: GitInfo | null;
   todo: TodoCounts | null;
+  mcp: McpServerRow[] | null; // null until pi-mcp-adapter publishes
+  subagents: string[]; // labels of running pi-subagents children
   queue: string[];
 };
 
@@ -232,6 +259,7 @@ function buildSnapshot(
   ctx: ExtensionContext,
   footerData: ReadonlyFooterDataProvider | undefined,
   git: GitInfo | null,
+  live: { mcp: McpServerRow[] | null; subagents: string[] },
 ): PanelData {
   const sm = ctx.sessionManager;
   const totals: Totals = {
@@ -269,6 +297,8 @@ function buildSnapshot(
     totals,
     git,
     todo: todoCounts(ctx),
+    mcp: live.mcp,
+    subagents: live.subagents,
     queue: queueTexts(footerData, ctx),
   };
 }
@@ -287,6 +317,12 @@ function todoEquals(a: TodoCounts | null, b: TodoCounts | null): boolean {
     && a.completed === b.completed;
 }
 
+function mcpEquals(a: McpServerRow[] | null, b: McpServerRow[] | null): boolean {
+  if (a === null || b === null) return a === b;
+  return a.length === b.length && a.every((row, index) =>
+    row.name === b[index]?.name && row.status === b[index]?.status);
+}
+
 function snapshotEquals(a: PanelData | undefined, b: PanelData): boolean {
   if (a === undefined) return false;
   return a.sessionName === b.sessionName && a.repoName === b.repoName
@@ -299,6 +335,8 @@ function snapshotEquals(a: PanelData | undefined, b: PanelData): boolean {
     && a.totals.totalTokens === b.totals.totalTokens
     && a.totals.cost === b.totals.cost
     && gitEquals(a.git, b.git) && todoEquals(a.todo, b.todo)
+    && mcpEquals(a.mcp, b.mcp)
+    && a.subagents.join("\u0000") === b.subagents.join("\u0000")
     && a.queue.join("\u0000") === b.queue.join("\u0000");
 }
 
@@ -316,10 +354,169 @@ function buildHeader(theme: Theme, getData: () => PanelData | undefined): Compon
   };
 }
 
-// The built-in footer repeats cwd/tokens/context/git — all of it lives in the
-// panel now, so the footer slot stays silent.
-function blankFooter(): Component & { dispose?(): void } {
-  return { render: () => [""], invalidate() {}, dispose() {} };
+// opencode's status line, rendered into the main column's footer slot. One
+// line; segments in priority order and the lowest-priority tail drops when the
+// main column is narrow. Key hints sit right-aligned.
+type StripState = {
+  running: boolean;
+  pulsePhase: number;
+  subagents: number;
+  tools: number;
+};
+
+function fmtTokensUpper(n: number): string {
+  return fmtTokens(n).replace(/([km])$/, (suffix) => suffix.toUpperCase());
+}
+
+// A moving pair of bright dots while a turn runs; dim and static when idle.
+function pulseDots(theme: Theme, state: StripState): string {
+  let dots = "";
+  for (let index = 0; index < PULSE_DOTS; index += 1) {
+    const bright = state.running
+      && (index === state.pulsePhase % PULSE_DOTS || index === (state.pulsePhase + 1) % PULSE_DOTS);
+    dots += theme.fg(bright ? "accent" : "dim", "·");
+  }
+  return dots;
+}
+
+function buildStrip(
+  getData: () => PanelData | undefined,
+  getState: () => StripState,
+  theme: Theme,
+): Component & { dispose?(): void } {
+  return {
+    render(width: number): string[] {
+      const data = getData();
+      const state = getState();
+      const segments: string[] = [];
+      segments.push(pulseDots(theme, state)
+        + (state.running ? ` ${theme.fg("text", "esc interrupt")}` : ""));
+      const counts: string[] = [];
+      if (state.subagents > 0) {
+        counts.push(theme.fg("text", `↓ ${state.subagents}`)
+          + theme.fg("dim", ` subagent${state.subagents === 1 ? "" : "s"}`));
+      }
+      if (state.tools > 0) {
+        counts.push(theme.fg("text", `${state.tools}`)
+          + theme.fg("dim", ` tool${state.tools === 1 ? "" : "s"}`));
+      }
+      if (counts.length > 0) segments.push(counts.join(theme.fg("dim", " · ")));
+      if (data !== undefined) {
+        if (data.contextTokens !== null) {
+          const percent = data.contextPercent
+            ?? (data.contextTokens / Math.max(1, data.contextWindow)) * 100;
+          segments.push(theme.fg("text", fmtTokensUpper(data.contextTokens))
+            + theme.fg("dim", ` (${Math.round(percent)}%)`));
+        }
+        if (data.modelId !== undefined) {
+          segments.push(theme.fg("text", data.modelId)
+            + (data.thinkingLevel === undefined ? "" : theme.fg("dim", ` · ${data.thinkingLevel}`)));
+        }
+        segments.push(theme.fg("text", fmtCost(data.totals.cost))
+          + theme.fg("dim", ` · ${fmtTokens(data.totals.totalTokens)} tok`));
+        if (data.git !== null) segments.push(gitText(data.git, theme));
+      }
+      const hints = theme.fg("text", "ctrl+p") + theme.fg("dim", " model")
+        + theme.fg("dim", " · ") + theme.fg("text", "/") + theme.fg("dim", " commands");
+      const hintsWidth = visibleWidth(hints);
+      // Keep the longest contiguous priority prefix that fits in the row; the
+      // right-aligned hints are lowest priority and only join leftover space.
+      const kept: string[] = [];
+      let used = 0;
+      for (const segment of segments) {
+        const segmentWidth = visibleWidth(segment);
+        const cost = kept.length === 0 ? segmentWidth : used + 3 + segmentWidth; // " · " separator
+        if (cost > width) break;
+        kept.push(segment);
+        used = cost;
+      }
+      let line = kept.join(theme.fg("dim", " · "));
+      if (kept.length > 0 && width - used >= hintsWidth + 2) {
+        line += " ".repeat(width - used - hintsWidth) + hints;
+      }
+      return [truncateToWidth(line, width)];
+    },
+    invalidate() {},
+    dispose() {},
+  };
+}
+
+// opencode's teal bar on the editor box: wrap the configured (or default)
+// editor and paint an accent column over its left edge. Input, submit,
+// history, keybindings and the embedded working status all delegate to the
+// inner editor.
+// pi's duck-typed editor extras (callbacks, autocomplete wiring, the embedded
+// working status, focus). All optional, so an EditorComponent fits structurally.
+type EditorFieldBag = {
+  onSubmit?: EditorComponent["onSubmit"];
+  onChange?: EditorComponent["onChange"];
+  borderColor?: EditorComponent["borderColor"];
+  addToHistory?: EditorComponent["addToHistory"];
+  insertTextAtCursor?: EditorComponent["insertTextAtCursor"];
+  getExpandedText?: EditorComponent["getExpandedText"];
+  setAutocompleteProvider?: EditorComponent["setAutocompleteProvider"];
+  setPaddingX?: EditorComponent["setPaddingX"];
+  setAutocompleteMaxVisible?: EditorComponent["setAutocompleteMaxVisible"];
+  setWorkingStatusIndicator?: (indicator: unknown) => void;
+  embedWorkingStatus?: boolean;
+  // app-level key wiring pi copies onto the factory editor by duck typing
+  actionHandlers?: Map<unknown, () => void>;
+  onEscape?: () => void;
+  onCtrlD?: () => void;
+  onPasteImage?: () => void;
+  onExtensionShortcut?: (data: string) => boolean;
+};
+
+function boxedEditor(inner: EditorComponent, getTheme: () => Theme): EditorComponent {
+  const innerFields = inner as EditorFieldBag;
+  const boxed: EditorComponent = {
+    render(width: number): string[] {
+      const lines = inner.render(width);
+      const bar = getTheme().fg("accent", "▎");
+      return lines.map((line) => compositeTuiLine(line, bar, 0, 1, width));
+    },
+    invalidate(): void { inner.invalidate(); },
+    getText(): string { return inner.getText(); },
+    setText(text: string): void { inner.setText(text); },
+    handleInput(data: string): void { inner.handleInput(data); },
+  };
+  const boxedFields = boxed as EditorFieldBag;
+  // pi assigns these on the factory editor after the call; forward them so the
+  // inner editor still fires submit/onChange from its own key handling.
+  for (const key of ["onSubmit", "onChange", "borderColor"] as const) {
+    Object.defineProperty(boxed, key, {
+      get: () => innerFields[key],
+      set: (value: EditorFieldBag[typeof key]) => { innerFields[key] = value; },
+    });
+  }
+  // pi copies its app-key wiring onto whatever the factory returns; forward it
+  // so the inner CustomEditor keeps clear/exit, escape and the rest.
+  Object.defineProperty(boxed, "actionHandlers", {
+    get: () => innerFields.actionHandlers,
+    set: (value: EditorFieldBag["actionHandlers"]) => { innerFields.actionHandlers = value; },
+  });
+  for (const key of ["onEscape", "onCtrlD", "onPasteImage", "onExtensionShortcut"] as const) {
+    Object.defineProperty(boxed, key, {
+      get: () => innerFields[key],
+      set: (value: EditorFieldBag[typeof key]) => { innerFields[key] = value; },
+    });
+  }
+  for (const key of ["addToHistory", "insertTextAtCursor", "getExpandedText",
+    "setAutocompleteProvider", "setPaddingX", "setAutocompleteMaxVisible",
+    "setWorkingStatusIndicator"] as const) {
+    const method = innerFields[key];
+    if (typeof method === "function") {
+      boxedFields[key] = method.bind(inner) as EditorFieldBag[typeof key];
+    }
+  }
+  if (typeof innerFields.setWorkingStatusIndicator === "function") {
+    boxedFields.embedWorkingStatus = true;
+  }
+  Object.defineProperty(boxed, "focused", {
+    get: () => (inner as { focused?: boolean }).focused,
+    set: (value: boolean | undefined) => { (inner as { focused?: boolean }).focused = value; },
+  });
+  return boxed;
 }
 
 function contextBar(data: PanelData, theme: Theme): string {
@@ -363,6 +560,13 @@ function todoText(todo: TodoCounts | null, theme: Theme): string {
   return parts.length === 0 ? theme.fg("dim", "none") : theme.fg("text", parts.join(" · "));
 }
 
+function mcpStatusColor(status: string): ThemeColor {
+  if (status === "connected") return "success";
+  if (status === "failed" || status === "blocked") return "error";
+  if (status === "needs-auth") return "warning";
+  return "dim";
+}
+
 function buildPanel(
   getTheme: () => Theme | undefined,
   getData: () => PanelData | undefined,
@@ -396,6 +600,24 @@ function buildPanel(
         lines.push(row("COST", clip(`${fmtCost(data.totals.cost)} · ${fmtTokens(data.totals.totalTokens)} tok`)));
         lines.push(row("GIT", clip(gitText(data.git, theme))));
         lines.push(row("TODO", clip(todoText(data.todo, theme))));
+        if (data.mcp === null || data.mcp.length === 0) {
+          lines.push(row("MCP", theme.fg("dim", "—")));
+        } else {
+          // opencode style: an MCP heading, then bullet + name left and the
+          // connection state right-aligned across the full panel width.
+          lines.push(row("MCP", ""));
+          const inner = Math.max(0, width - 2);
+          for (const server of data.mcp) {
+            const color = mcpStatusColor(server.status);
+            const name = `${theme.fg(color, "•")} ${theme.fg("text", server.name)}`;
+            const state = theme.fg(color, server.status);
+            const gap = Math.max(1, inner - 2 - visibleWidth(name) - visibleWidth(state));
+            lines.push(`${border}  ${name}${" ".repeat(gap)}${state}`);
+          }
+        }
+        lines.push(row("SUBAGENTS", data.subagents.length === 0
+          ? theme.fg("dim", "—")
+          : clip(theme.fg("text", data.subagents.join(" · ")))));
         lines.push(row("STATUSES", data.queue.length === 0
           ? theme.fg("dim", "—")
           : clip(theme.fg("text", data.queue.join(" · ")))));
@@ -1155,21 +1377,28 @@ function installCopyButtons(options: {
       const nativeLines = originalUserRender.call(this, width);
       const pad = typeof this.outputPad === "number" ? this.outputPad : 1;
       const col = width - pad - LABEL.length;
-      if (!active() || nativeLines.length < 2 || col < 1 || typeof this.text !== "string") {
+      if (!active()) {
         cancelStalePress(this, []);
         userRegions.delete(this);
         return nativeLines;
       }
+      const theme = options.getTheme();
+      // opencode's accent bar down the user bubble's left edge.
+      const bar = theme.fg("accent", "▎");
+      if (nativeLines.length < 2 || col < 1 || typeof this.text !== "string") {
+        cancelStalePress(this, []);
+        userRegions.delete(this);
+        return nativeLines.map((line) => compositeTuiLine(line, bar, 0, 1, width));
+      }
       // The last row is the bubble's bottom padding, so the label never shares a row with a code-block label.
       const row = nativeLines.length - 1;
-      const theme = options.getTheme();
       const button = theme.bg("userMessageBg", label());
       const cached = userRegions.get(this);
       if (cached && cached.source === nativeLines && cached.label === button && cached.width === width
         && cached.region.row === row && cached.region.col === col && cached.region.text === this.text) {
         return cached.lines;
       }
-      const lines = [...nativeLines];
+      const lines = nativeLines.map((line) => compositeTuiLine(line, bar, 0, 1, width));
       lines[row] = compositeTuiLine(lines[row] ?? "", button, col, LABEL.length, width);
       const region = { row, col, width: LABEL.length, text: this.text };
       cancelStalePress(this, [region]);
@@ -1599,11 +1828,42 @@ export default function pengusShell(pi: ExtensionAPI): void {
   let lastGitAt = 0;
   let lastGit: GitInfo | null = null;
   let copyButtons: { cleanup: () => void; refresh: () => void } | undefined;
+  let running = false;
+  let pulsePhase = 0;
+  let pulseTimer: ReturnType<typeof setInterval> | undefined;
+  const activeTools = new Set<string>();
+  const children = new Map<string, string>(); // run id -> label, pi-subagents
+  let mcpServers: McpServerRow[] | null = null;
+  let editorBase: EditorFactory | undefined;
+  let editorBaseCaptured = false;
 
   const telemetry = new TurnTelemetryTracker();
 
   registerCompactToolViews(pi);
   pi.registerMarkdownTransformer(markCopyScope);
+
+  const nudge = (): void => {
+    liveTui?.requestRender();
+  };
+
+  // Same machinery as the tool-row pulses: an unref'd interval that only exists
+  // while something is moving, flipping a phase the strip reads at render time.
+  const startPulse = (): void => {
+    running = true;
+    if (pulseTimer !== undefined) return;
+    pulseTimer = setInterval(() => {
+      pulsePhase = (pulsePhase + 1) % PULSE_DOTS;
+      nudge();
+    }, PULSE_MS);
+    pulseTimer.unref();
+  };
+
+  const stopPulse = (): void => {
+    running = false;
+    if (pulseTimer !== undefined) clearInterval(pulseTimer);
+    pulseTimer = undefined;
+    pulsePhase = 0;
+  };
 
   // git subprocesses coalesce: a refresh younger than 2s reuses the last one
   // (same idea as pi-open-tui's GitStatusRefresher).
@@ -1618,10 +1878,12 @@ export default function pengusShell(pi: ExtensionAPI): void {
 
   const refreshSnapshot = (): void => {
     if (lastCtx === undefined) return;
-    const next = buildSnapshot(lastCtx, footerData, gitRefreshed(lastCtx.cwd));
+    const next = buildSnapshot(lastCtx, footerData, gitRefreshed(lastCtx.cwd),
+      { mcp: mcpServers, subagents: [...children.values()] });
     if (snapshotEquals(snapshot, next)) return;
     snapshot = next;
     snapshotDirty = true;
+    nudge();
   };
 
   const paintBackground = (tui: TUI): void => {
@@ -1667,10 +1929,28 @@ export default function pengusShell(pi: ExtensionAPI): void {
       return buildHeader(theme, () => snapshot);
     };
     ctx.ui.setHeader(factory);
-    ctx.ui.setFooter((_tui, _theme, data) => {
+    ctx.ui.setFooter((_tui, theme, data) => {
       footerData = data;
-      return blankFooter();
+      return buildStrip(() => snapshot, () => ({
+        running,
+        pulsePhase,
+        subagents: children.size,
+        tools: activeTools.size,
+      }), theme);
     });
+    // Accent-boxed editor: wrap whatever editor pi or another extension
+    // configured (captured once per process) or pi's default CustomEditor.
+    const configuredEditor = ctx.ui.getEditorComponent();
+    if (!editorBaseCaptured) {
+      editorBaseCaptured = true;
+      editorBase = configuredEditor;
+    }
+    ctx.ui.setEditorComponent((tui, editorTheme, keybindings) => boxedEditor(
+      editorBase !== undefined
+        ? editorBase(tui, editorTheme, keybindings)
+        : new CustomEditor(tui, editorTheme, keybindings, { embedWorkingStatus: true }),
+      () => liveTheme ?? ctx.ui.theme,
+    ));
     timer ??= setInterval(() => {
       // Keep panel data fresh (git subprocesses coalesce) and re-assert the
       // layout wrap only when something unmounted it — a mode switch or a
@@ -1705,6 +1985,10 @@ export default function pengusShell(pi: ExtensionAPI): void {
       liveTui?.terminal.write(escapeSequence("]111\x1b\\")); // reset bg (OSC 111)
       bgPaintedFor = undefined;
     }
+    stopPulse();
+    activeTools.clear();
+    children.clear();
+    mcpServers = null;
     myRoot = undefined;
     innerRoot = undefined;
     liveTui = undefined;
@@ -1717,8 +2001,50 @@ export default function pengusShell(pi: ExtensionAPI): void {
     lastGit = null;
   });
 
+  // pi-mcp-adapter publishes sanitized status snapshots on the shared bus.
+  pi.events.on(MCP_STATUS_CHANNEL, (payload) => {
+    const servers = (payload as McpStatusPayload | undefined)?.servers;
+    mcpServers = Array.isArray(servers)
+      ? servers.map((server) => ({ name: String(server.name), status: String(server.status) }))
+      : null;
+    refreshSnapshot();
+    nudge();
+  });
+  const childLabel = (payload: SubagentEventPayload): string => {
+    const description = typeof payload.description === "string" ? payload.description.trim() : "";
+    if (description) return description;
+    return typeof payload.agent === "string" && payload.agent ? payload.agent : "child";
+  };
+  // pi-subagents announces runs two ways: async start/complete, plus the
+  // foreground lifecycle event; both key by run id.
+  pi.events.on(SUBAGENT_STARTED_CHANNEL, (payload) => {
+    const event = (payload ?? {}) as SubagentEventPayload;
+    const id = String(event.id ?? "");
+    if (!id) return;
+    children.set(id, childLabel(event));
+    refreshSnapshot();
+    nudge();
+  });
+  pi.events.on(SUBAGENT_COMPLETE_CHANNEL, (payload) => {
+    const id = String(((payload ?? {}) as SubagentEventPayload).id ?? "");
+    if (!id || !children.delete(id)) return;
+    refreshSnapshot();
+    nudge();
+  });
+  pi.events.on(SUBAGENT_LIFECYCLE_CHANNEL, (payload) => {
+    const event = (payload ?? {}) as SubagentEventPayload;
+    const id = String(event.id ?? "");
+    if (!id) return;
+    if (event.status === "started") children.set(id, childLabel(event));
+    else if (!children.delete(id)) return;
+    refreshSnapshot();
+    nudge();
+  });
+
   pi.on("agent_start", (event) => {
     telemetry.handle(event);
+    startPulse();
+    nudge();
   });
   pi.on("turn_start", (event) => {
     telemetry.handle(event);
@@ -1736,10 +2062,14 @@ export default function pengusShell(pi: ExtensionAPI): void {
   });
   pi.on("tool_execution_start", (event) => {
     telemetry.handle(event);
+    activeTools.add(event.toolCallId);
+    nudge();
   });
-  pi.on("tool_execution_end", (_event, ctx) => {
+  pi.on("tool_execution_end", (event, ctx) => {
     lastCtx = ctx;
     refreshSnapshot();
+    activeTools.delete(event.toolCallId);
+    nudge();
   });
   pi.on("turn_end", (event) => {
     telemetry.handle(event);
@@ -1747,6 +2077,8 @@ export default function pengusShell(pi: ExtensionAPI): void {
   pi.on("agent_end", (_event, ctx) => {
     lastCtx = ctx;
     refreshSnapshot();
+    stopPulse();
+    nudge();
   });
   pi.on("agent_settled", (event, ctx) => {
     lastCtx = ctx;
@@ -1756,6 +2088,8 @@ export default function pengusShell(pi: ExtensionAPI): void {
       if (message) ctx.ui.notify(message, "info");
     }
     refreshSnapshot();
+    stopPulse();
+    nudge();
   });
   pi.on("model_select", (_event, ctx) => {
     lastCtx = ctx;
