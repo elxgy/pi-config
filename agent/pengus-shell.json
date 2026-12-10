@@ -1,0 +1,23 @@
+{
+  "panelWidth": 34,
+  "minWidthForPanel": 94,
+  "panelRows": [
+    { "id": "session", "on": true },
+    { "id": "model", "on": true },
+    { "id": "context", "on": true },
+    { "id": "tokens", "on": true },
+    { "id": "cost", "on": true },
+    { "id": "git", "on": true },
+    { "id": "todo", "on": true },
+    { "id": "mcp", "on": true },
+    { "id": "subagents", "on": true },
+    { "id": "statuses", "on": true }
+  ],
+  "stripSegments": [
+    { "id": "interrupt", "on": true },
+    { "id": "counts", "on": true },
+    { "id": "context", "on": true },
+    { "id": "hints", "on": true }
+  ],
+  "bubbleTintRatio": 0.08
+}

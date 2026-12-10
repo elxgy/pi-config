@@ -38,7 +38,7 @@
   },
   "enableInstallTelemetry": false,
   "treeFilterMode": "default",
-  "fullscreenScrollbar": "auto",
+  "fullscreenScrollbar": "hidden",
   "fullscreenExitOutput": "transcript",
   "fullscreenCopyOnSelect": true,
   "hideThinkingBlock": true,

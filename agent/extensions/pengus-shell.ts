@@ -35,11 +35,14 @@ import type {
   TurnEndEvent,
   TurnStartEvent,
 } from "@earendil-works/pi-coding-agent";
-import { copyToClipboard, CustomEditor, UserMessageComponent } from "@earendil-works/pi-coding-agent";
+import {
+  copyToClipboard, CustomEditor, getAgentDir, UserMessageComponent,
+} from "@earendil-works/pi-coding-agent";
 import type { MarkdownTransformContext } from "@earendil-works/pi-coding-agent";
 import type { AssistantMessage, Usage } from "@earendil-works/pi-ai";
 import { replayFromBranch } from "@juicesharp/rpiv-todo/state/replay.ts";
 import {
+  backgroundAnsi,
   Box,
   compositeTuiLine,
   getCapabilities,
@@ -47,9 +50,11 @@ import {
   HStack,
   imageFallback,
   Markdown,
+  mixColors,
   Marked,
   Spacer,
   stripTerminalSequences,
+  styleTextWithAnsi,
   Text,
   truncateToWidth,
   TuiAltScreen,
@@ -65,18 +70,119 @@ import {
 } from "@earendil-works/pi-tui";
 import { execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
+import { readFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { basename, isAbsolute, relative, sep } from "node:path";
+import { basename, isAbsolute, join, relative, sep } from "node:path";
 
 const BG = "#16161D"; // kengus bg
-const PANEL_WIDTH = 34;
-const MIN_WIDTH_FOR_PANEL = 94; // panel + 60 columns of main column
 const REASSERT_MS = 1500;
 const GIT_REFRESH_MS = 2000;
-const PULSE_MS = 500; // footer strip interrupt-state pulse
+const PULSE_MS = 500; // header spinner / pulse phase tick
 const PULSE_DOTS = 8;
 const LABEL_WIDTH = 9; // widest row label ("SUBAGENTS")
 const BAR_WIDTH = 10;
+
+// ---------------------------------------------------------------- shell config
+
+const PANEL_ROW_IDS = ["session", "model", "context", "tokens", "cost", "git",
+  "todo", "mcp", "subagents", "statuses"] as const;
+type PanelRowId = (typeof PANEL_ROW_IDS)[number];
+const STRIP_SEGMENT_IDS = ["interrupt", "counts", "context", "hints"] as const;
+type StripSegmentId = (typeof STRIP_SEGMENT_IDS)[number];
+
+type ShellConfig = {
+  panelWidth: number;
+  minWidthForPanel: number;
+  panelRows: Array<{ id: PanelRowId; on: boolean }>;
+  stripSegments: Array<{ id: StripSegmentId; on: boolean }>;
+  bubbleTintRatio: number;
+};
+
+function defaultShellConfig(): ShellConfig {
+  return {
+    panelWidth: 34,
+    minWidthForPanel: 94, // panel + 60 columns of main column
+    panelRows: PANEL_ROW_IDS.map((id) => ({ id, on: true })),
+    stripSegments: STRIP_SEGMENT_IDS.map((id) => ({ id, on: true })),
+    bubbleTintRatio: 0.08,
+  };
+}
+
+// File-order entries win; ids the file omits keep their default place and on
+// state, so a partial file never drops a row silently.
+function orderedRows<T extends string>(
+  value: unknown,
+  ids: readonly T[],
+  rejected: string[],
+  key: string,
+): Array<{ id: T; on: boolean }> {
+  const states = new Map<T, boolean>();
+  if (value !== undefined) {
+    if (!Array.isArray(value)) {
+      rejected.push(key);
+    } else {
+      for (const entry of value as unknown[]) {
+        if (typeof entry !== "object" || entry === null) {
+          rejected.push(key);
+          continue;
+        }
+        const { id, on } = entry as { id?: unknown; on?: unknown };
+        if (typeof id === "string" && (ids as readonly string[]).includes(id)
+          && typeof on === "boolean") {
+          if (!states.has(id as T)) states.set(id as T, on);
+        } else {
+          rejected.push(key);
+        }
+      }
+    }
+  }
+  const ordered: Array<{ id: T; on: boolean }> = [...states].map(([id, on]) => ({ id, on }));
+  for (const id of ids) if (!states.has(id)) ordered.push({ id, on: true });
+  return ordered;
+}
+
+// Validated read of the agent-dir config: every bad value falls back to its
+// default and the key names ride one notify; a missing file stays silent.
+function loadShellConfig(path: string, notify: (keys: string[]) => void): ShellConfig {
+  const config = defaultShellConfig();
+  let raw: unknown;
+  try {
+    raw = JSON.parse(readFileSync(path, "utf-8"));
+  } catch (error) {
+    if ((error as { code?: string }).code !== "ENOENT") notify(["(json)"]);
+    return config;
+  }
+  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) {
+    notify(["(json)"]);
+    return config;
+  }
+  const record = raw as Record<string, unknown>;
+  const rejected: string[] = [];
+  const integerField = (key: string, min: number, max: number): number | undefined => {
+    const value = record[key];
+    if (value === undefined) return undefined;
+    if (typeof value === "number" && Number.isInteger(value) && value >= min && value <= max) return value;
+    rejected.push(key);
+    return undefined;
+  };
+  const panelWidth = integerField("panelWidth", 20, 96);
+  if (panelWidth !== undefined) config.panelWidth = panelWidth;
+  const minWidthForPanel = integerField("minWidthForPanel", 60, 240);
+  if (minWidthForPanel !== undefined) config.minWidthForPanel = minWidthForPanel;
+  const ratio = record.bubbleTintRatio;
+  if (ratio !== undefined) {
+    if (typeof ratio === "number" && ratio >= 0 && ratio <= 1) config.bubbleTintRatio = ratio;
+    else rejected.push("bubbleTintRatio");
+  }
+  config.panelRows = orderedRows(record.panelRows, PANEL_ROW_IDS, rejected, "panelRows");
+  config.stripSegments = orderedRows(record.stripSegments, STRIP_SEGMENT_IDS, rejected, "stripSegments");
+  if (rejected.length > 0) notify(rejected);
+  return config;
+}
+
+// Live config plus a revision counter so snapshot equality notices a reload.
+let shellConfig: ShellConfig = defaultShellConfig();
+let configRevision = 0;
 
 // Shared-bus channels: pi-mcp-adapter status snapshots and pi-subagents runs.
 const MCP_STATUS_CHANNEL = "pi-mcp-adapter/status/v1";
@@ -208,11 +314,13 @@ type PanelData = {
   mcp: McpServerRow[] | null; // null until pi-mcp-adapter publishes
   subagents: string[]; // labels of running pi-subagents children
   queue: string[];
+  configRevision: number; // bumps on every config load; equality-relevant
 };
 
+// One unit dialect everywhere (panel, strip, telemetry): uppercase K/M.
 function fmtTokens(n: number): string {
   if (n < 1000) return `${n}`;
-  if (n < 1_000_000) return `${(n / 1000).toFixed(1)}k`;
+  if (n < 1_000_000) return `${(n / 1000).toFixed(1)}K`;
   return `${(n / 1_000_000).toFixed(1)}M`;
 }
 
@@ -255,7 +363,7 @@ function buildSnapshot(
   ctx: ExtensionContext,
   footerData: ReadonlyFooterDataProvider | undefined,
   git: GitInfo | null,
-  live: { mcp: McpServerRow[] | null; subagents: string[] },
+  live: { mcp: McpServerRow[] | null; subagents: string[]; configRevision: number },
 ): PanelData {
   const sm = ctx.sessionManager;
   const totals: Totals = {
@@ -296,6 +404,7 @@ function buildSnapshot(
     mcp: live.mcp,
     subagents: live.subagents,
     queue: queueTexts(footerData, ctx),
+    configRevision: live.configRevision,
   };
 }
 
@@ -333,17 +442,31 @@ function snapshotEquals(a: PanelData | undefined, b: PanelData): boolean {
     && gitEquals(a.git, b.git) && todoEquals(a.todo, b.todo)
     && mcpEquals(a.mcp, b.mcp)
     && a.subagents.join("\u0000") === b.subagents.join("\u0000")
-    && a.queue.join("\u0000") === b.queue.join("\u0000");
+    && a.queue.join("\u0000") === b.queue.join("\u0000")
+    && a.configRevision === b.configRevision;
 }
 
 // ---------------------------------------------------------------- header & panel
 
-function buildHeader(theme: Theme, getData: () => PanelData | undefined): Component {
+// Braille frames cycled by the pulse timer's phase while a turn runs.
+const SPINNER_FRAMES = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧"];
+
+function buildHeader(
+  theme: Theme,
+  getData: () => PanelData | undefined,
+  getState: () => { running: boolean; pulsePhase: number },
+): Component {
   return {
     render(width: number): string[] {
       const data = getData();
+      const state = getState();
       const name = data?.sessionName ?? data?.repoName ?? basename(process.cwd());
-      const left = ` ${theme.fg("accent", theme.bold("π"))} ${theme.fg("text", name)} ${theme.fg("dim", "· pengus-shell")}`;
+      // opencode parks the working spinner on the session title row; static
+      // (absent) when idle.
+      const spinner = state.running
+        ? theme.fg("accent", SPINNER_FRAMES[state.pulsePhase % SPINNER_FRAMES.length]) + " "
+        : "";
+      const left = ` ${theme.fg("accent", theme.bold("π"))} ${spinner}${theme.fg("text", name)} ${theme.fg("dim", "· pengus-shell")}`;
       return [truncateToWidth(left, width)];
     },
     invalidate() {},
@@ -360,17 +483,14 @@ type StripState = {
   tools: number;
 };
 
-function fmtTokensUpper(n: number): string {
-  return fmtTokens(n).replace(/([km])$/, (suffix) => suffix.toUpperCase());
-}
 
-// A moving pair of bright dots while a turn runs; dim and static when idle.
-function pulseDots(theme: Theme, state: StripState): string {
+
+// opencode's strip dots never move: dim and static in both states; the
+// working state reads as the dots plus the `esc interrupt` segment.
+function pulseDots(theme: Theme): string {
   let dots = "";
   for (let index = 0; index < PULSE_DOTS; index += 1) {
-    const bright = state.running
-      && (index === state.pulsePhase % PULSE_DOTS || index === (state.pulsePhase + 1) % PULSE_DOTS);
-    dots += theme.fg(bright ? "accent" : "dim", "·");
+    dots += theme.fg("dim", "·");
   }
   return dots;
 }
@@ -384,40 +504,44 @@ function buildStrip(
     render(width: number): string[] {
       const data = getData();
       const state = getState();
+      // Runtime-only segments: model, cost and git live in the panel alone.
+      // The config order and on/off decide what appears; hints stay right.
       const segments: string[] = [];
-      segments.push(pulseDots(theme, state)
-        + (state.running ? ` ${theme.fg("text", "esc interrupt")}` : ""));
-      const counts: string[] = [];
-      if (state.subagents > 0) {
-        counts.push(theme.fg("text", `↓ ${state.subagents}`)
-          + theme.fg("dim", ` subagent${state.subagents === 1 ? "" : "s"}`));
-      }
-      if (state.tools > 0) {
-        counts.push(theme.fg("text", `${state.tools}`)
-          + theme.fg("dim", ` tool${state.tools === 1 ? "" : "s"}`));
-      }
-      if (counts.length > 0) segments.push(counts.join(theme.fg("dim", " · ")));
-      if (data !== undefined) {
-        if (data.contextTokens !== null) {
+      let hintsOn = false;
+      for (const entry of shellConfig.stripSegments) {
+        if (!entry.on) continue;
+        if (entry.id === "hints") {
+          hintsOn = true;
+          continue;
+        }
+        if (entry.id === "interrupt") {
+          segments.push(pulseDots(theme)
+            + (state.running ? ` ${theme.fg("text", "esc interrupt")}` : ""));
+          continue;
+        }
+        if (entry.id === "counts") {
+          const counts: string[] = [];
+          if (state.subagents > 0) {
+            counts.push(theme.fg("text", `↓ ${state.subagents}`)
+              + theme.fg("dim", ` subagent${state.subagents === 1 ? "" : "s"}`));
+          }
+          if (state.tools > 0) {
+            counts.push(theme.fg("text", `${state.tools}`)
+              + theme.fg("dim", ` tool${state.tools === 1 ? "" : "s"}`));
+          }
+          if (counts.length > 0) segments.push(counts.join(theme.fg("dim", " · ")));
+          continue;
+        }
+        if (entry.id === "context" && data !== undefined && data.contextTokens !== null) {
           const percent = data.contextPercent
             ?? (data.contextTokens / Math.max(1, data.contextWindow)) * 100;
-          segments.push(theme.fg("text", fmtTokensUpper(data.contextTokens))
+          segments.push(theme.fg("text", fmtTokens(data.contextTokens))
             + theme.fg("dim", ` (${Math.round(percent)}%)`));
         }
-        if (data.modelId !== undefined) {
-          segments.push(theme.fg("text", data.modelId)
-            + (data.thinkingLevel === undefined ? "" : theme.fg("dim", ` · ${data.thinkingLevel}`)));
-        }
-        segments.push(theme.fg("text", fmtCost(data.totals.cost))
-          + theme.fg("dim", ` · ${fmtTokens(data.totals.totalTokens)} tok`));
-        // Last data segment: the first one a narrow strip drops. The strip
-        // and the panel read the same snapshot, so a visible GIT row with no
-        // git here is truncation by priority, not divergent data.
-        if (data.git !== null) segments.push(gitText(data.git, theme));
       }
       const hints = theme.fg("text", "ctrl+p") + theme.fg("dim", " model")
         + theme.fg("dim", " · ") + theme.fg("text", "/") + theme.fg("dim", " commands");
-      const hintsWidth = visibleWidth(hints);
+      const hintsWidth = hintsOn ? visibleWidth(hints) : 0;
       // Keep the longest contiguous priority prefix that fits in the row; the
       // right-aligned hints are lowest priority and only join leftover space.
       const kept: string[] = [];
@@ -430,10 +554,10 @@ function buildStrip(
         used = cost;
       }
       let line = kept.join(theme.fg("dim", " · "));
-      if (kept.length > 0 && width - used >= hintsWidth + 2) {
+      if (hintsOn && kept.length > 0 && width - used >= hintsWidth + 2) {
         line += " ".repeat(width - used - hintsWidth) + hints;
       }
-      return [truncateToWidth(line, width)];
+      return [truncateToWidth(line, width, "…")];
     },
     invalidate() {},
     dispose() {},
@@ -470,7 +594,7 @@ type EditorFieldBag = {
   handleMouse?: (event: TuiMouseEvent) => TuiMouseEventResult | undefined;
 };
 
-function boxedEditor(inner: EditorComponent, getTheme: () => Theme): EditorComponent {
+function boxedEditor(inner: EditorComponent, getTheme: () => Theme, getTintRatio: () => number): EditorComponent {
   const innerFields = inner as EditorFieldBag;
   // The accent bar below covers column 0; with the editor's default paddingX
   // of 0 the first grapheme of the text would sit under it. One column of
@@ -484,14 +608,20 @@ function boxedEditor(inner: EditorComponent, getTheme: () => Theme): EditorCompo
   // userMessageBg is a background slot, fg() throws on it) keeps glyphs that
   // carry their own fg, like the working status, intact.
   inner.borderColor = (text) => text.replaceAll("─", " ");
+  // The working status belongs on the header spinner, not inside the card:
+  // pi keeps wiring the indicator onto the wrapper (embedWorkingStatus below)
+  // so statusContainer stays empty, but the inner editor renders its plain
+  // border — blanked above — so no spinner row survives inside the box.
+  innerFields.embedWorkingStatus = false;
   const boxed: EditorComponent = {
     render(width: number): string[] {
       const theme = getTheme();
       const lines = inner.render(width);
       // opencode's card grammar: filled block + one accent column, no framing
-      // rules. The fill is the user-message tone; borderColor below blanks
-      // the inner rules so only the fill and the bar read.
-      return lines.map((line) => withAccentColumn(theme.bg("userMessageBg", line), theme, width));
+      // rules. The fill is the accent-tinted user-message tone; borderColor
+      // below blanks the inner rules so only fill and bar read.
+      const bg = tintedCardBg(theme, getTintRatio());
+      return lines.map((line) => withAccentColumn(styleTextWithAnsi(line, undefined, bg, {}), theme, width));
     },
     invalidate(): void { inner.invalidate(); },
     getText(): string { return inner.getText(); },
@@ -573,7 +703,7 @@ function contextBar(data: PanelData, theme: Theme): string {
   const bar =
     theme.fg(color, "█".repeat(filled)) +
     theme.fg("dim", "░".repeat(BAR_WIDTH - filled));
-  return `${bar} ${theme.fg(color, `${Math.round(clamped)}%`)}`;
+  return `${bar} ${theme.fg("text", `${Math.round(clamped)}%`)}`;
 }
 
 function gitText(gitInfoData: GitInfo | null, theme: Theme): string {
@@ -581,7 +711,7 @@ function gitText(gitInfoData: GitInfo | null, theme: Theme): string {
   const parts: string[] = [
     gitInfoData.branch === null
       ? theme.fg("dim", "(detached)")
-      : theme.fg("accent", gitInfoData.branch),
+      : theme.fg("text", gitInfoData.branch),
   ];
   const dirty = gitInfoData.staged + gitInfoData.modified + gitInfoData.untracked;
   if (dirty > 0) parts.push(theme.fg("warning", `*${dirty}`));
@@ -612,6 +742,14 @@ function withAccentColumn(line: string, theme: Theme, width: number): string {
   return compositeTuiLine(line, theme.fg("accent", "▎"), 0, 1, width);
 }
 
+/** Bubble/editor fill: the accent mixed into the user-message background so
+ *  fill and accent column read as one family; ratio from the shell config.
+ *  mixColors' amount weights the SECOND argument, so the bg leads. */
+function tintedCardBg(theme: Theme, ratio: number): string {
+  return backgroundAnsi(mixColors(theme.colors.userMessageBg, theme.colors.accent, ratio),
+    theme.getColorMode());
+}
+
 function buildPanel(
   getTheme: () => Theme | undefined,
   getData: () => PanelData | undefined,
@@ -622,51 +760,58 @@ function buildPanel(
       if (theme === undefined) return [];
       const data = getData();
       // opencode's panel: no border column — a 2-space indent, the label and
-      // the value; separation below the last row is plain background.
+      // the value; separation below the last row is plain background. One
+      // color family: dim labels, `text` values; semantic hue survives only
+      // in the context bar fill, git dirty/ahead/behind and the MCP state.
       const valueWidth = Math.max(0, width - 2 - LABEL_WIDTH - 1);
       const row = (label: string, value: string): string =>
         `  ${theme.fg("dim", label.padEnd(LABEL_WIDTH))} ${value}`;
+      const clip = (text: string): string => truncateToWidth(text, valueWidth, "…");
       const lines: string[] = [];
       if (data !== undefined) {
-        const clip = (text: string): string => truncateToWidth(text, valueWidth);
-        lines.push(row("SESSION", clip(theme.fg("accent", data.sessionName ?? data.repoName))));
-        let model: string;
-        if (data.modelId === undefined) {
-          model = theme.fg("dim", "—");
-        } else {
-          const thinking = data.thinkingLevel === undefined
-            ? ""
-            : theme.fg("muted", ` · ${data.thinkingLevel}`);
-          model = theme.fg("text", data.modelId) + thinking;
+        const builders: Record<PanelRowId, () => string[]> = {
+          session: () => [row("SESSION", clip(theme.fg("text", data.sessionName ?? data.repoName)))],
+          model: () => {
+            const thinking = data.thinkingLevel === undefined
+              ? ""
+              : theme.fg("dim", ` · ${data.thinkingLevel}`);
+            return [row("MODEL", clip(data.modelId === undefined
+              ? theme.fg("dim", "—")
+              : theme.fg("text", data.modelId) + thinking))];
+          },
+          context: () => [row("CONTEXT", clip(contextBar(data, theme)))],
+          tokens: () => [row("TOKENS", clip(theme.fg("text",
+            `in ${fmtTokens(data.totals.input)} · out ${fmtTokens(data.totals.output)}`)))],
+          cost: () => [row("COST", clip(theme.fg("text",
+            `${fmtCost(data.totals.cost)} · ${fmtTokens(data.totals.totalTokens)} tok`)))],
+          git: () => [row("GIT", clip(gitText(data.git, theme)))],
+          todo: () => [row("TODO", clip(todoText(data.todo, theme)))],
+          mcp: () => {
+            if (data.mcp === null || data.mcp.length === 0) return [row("MCP", theme.fg("dim", "—"))];
+            // opencode style: an MCP heading, then bullet + name left and the
+            // connection state right-aligned across the full panel width.
+            const rows = [row("MCP", "")];
+            for (const server of data.mcp) {
+              const color = mcpStatusColor(server.status);
+              const name = `${theme.fg(color, "•")} ${theme.fg("text", server.name)}`;
+              const state = theme.fg(color, server.status);
+              const gap = Math.max(1, width - 2 - visibleWidth(name) - visibleWidth(state));
+              rows.push(`  ${name}${" ".repeat(gap)}${state}`);
+            }
+            return rows;
+          },
+          subagents: () => [row("SUBAGENTS", data.subagents.length === 0
+            ? theme.fg("dim", "—")
+            : clip(theme.fg("text", data.subagents.join(" · "))))],
+          statuses: () => [row("STATUSES", data.queue.length === 0
+            ? theme.fg("dim", "—")
+            : clip(theme.fg("text", data.queue.join(" · "))))],
+        };
+        for (const entry of shellConfig.panelRows) {
+          if (entry.on) lines.push(...builders[entry.id]());
         }
-        lines.push(row("MODEL", clip(model)));
-        lines.push(row("CONTEXT", clip(contextBar(data, theme))));
-        lines.push(row("TOKENS", clip(`in ${fmtTokens(data.totals.input)} · out ${fmtTokens(data.totals.output)}`)));
-        lines.push(row("COST", clip(`${fmtCost(data.totals.cost)} · ${fmtTokens(data.totals.totalTokens)} tok`)));
-        lines.push(row("GIT", clip(gitText(data.git, theme))));
-        lines.push(row("TODO", clip(todoText(data.todo, theme))));
-        if (data.mcp === null || data.mcp.length === 0) {
-          lines.push(row("MCP", theme.fg("dim", "—")));
-        } else {
-          // opencode style: an MCP heading, then bullet + name left and the
-          // connection state right-aligned across the full panel width.
-          lines.push(row("MCP", ""));
-          for (const server of data.mcp) {
-            const color = mcpStatusColor(server.status);
-            const name = `${theme.fg(color, "•")} ${theme.fg("text", server.name)}`;
-            const state = theme.fg(color, server.status);
-            const gap = Math.max(1, width - 2 - visibleWidth(name) - visibleWidth(state));
-            lines.push(`  ${name}${" ".repeat(gap)}${state}`);
-          }
-        }
-        lines.push(row("SUBAGENTS", data.subagents.length === 0
-          ? theme.fg("dim", "—")
-          : clip(theme.fg("text", data.subagents.join(" · ")))));
-        lines.push(row("STATUSES", data.queue.length === 0
-          ? theme.fg("dim", "—")
-          : clip(theme.fg("text", data.queue.join(" · ")))));
       }
-      return lines.map((line) => truncateToWidth(line, width));
+      return lines.map((line) => truncateToWidth(line, width, "…"));
     },
     invalidate() {},
   };
@@ -1234,6 +1379,7 @@ function patch<T extends object, K extends keyof T>(target: T, key: K, value: T[
 function installCopyButtons(options: {
   getTui: () => TUI | undefined;
   getTheme: () => Theme;
+  getTintRatio: () => number;
   isEnabled: () => boolean;
 }): { cleanup: () => void; refresh: () => void } {
   // SAFETY: Pi's own prototype — the private fields listed in
@@ -1425,21 +1571,29 @@ function installCopyButtons(options: {
         return nativeLines;
       }
       const theme = options.getTheme();
-      // opencode's accent bar down the user bubble's left edge.
+      const tint = tintedCardBg(theme, options.getTintRatio());
+      // pi's Markdown embeds a userMessageBg escape on every span, which would
+      // overrule a wrapper bg; swap those escapes for the tint instead, and
+      // keep the wrapper so the padding rows stay filled too.
+      const nativeBg = backgroundAnsi(theme.colors.userMessageBg, theme.getColorMode());
+      const tinted = (line: string): string =>
+        styleTextWithAnsi(line.split(nativeBg).join(tint), undefined, tint, {});
+      // opencode's accent bar down the user bubble's left edge; the tint
+      // re-fills pi's own user-message background so bar and fill agree.
       if (nativeLines.length < 2 || col < 1 || typeof this.text !== "string") {
         cancelStalePress(this, []);
         userRegions.delete(this);
-        return nativeLines.map((line) => withAccentColumn(line, theme, width));
+        return nativeLines.map((line) => withAccentColumn(tinted(line), theme, width));
       }
       // The last row is the bubble's bottom padding, so the label never shares a row with a code-block label.
       const row = nativeLines.length - 1;
-      const button = theme.bg("userMessageBg", label());
+      const button = styleTextWithAnsi(label(), undefined, tint, {});
       const cached = userRegions.get(this);
       if (cached && cached.source === nativeLines && cached.label === button && cached.width === width
         && cached.region.row === row && cached.region.col === col && cached.region.text === this.text) {
         return cached.lines;
       }
-      const lines = nativeLines.map((line) => withAccentColumn(line, theme, width));
+      const lines = nativeLines.map((line) => withAccentColumn(tinted(line), theme, width));
       lines[row] = compositeTuiLine(lines[row] ?? "", button, col, LABEL.length, width);
       const region = { row, col, width: LABEL.length, text: this.text };
       cancelStalePress(this, [region]);
@@ -1920,7 +2074,7 @@ export default function pengusShell(pi: ExtensionAPI): void {
   const refreshSnapshot = (): void => {
     if (lastCtx === undefined) return;
     const next = buildSnapshot(lastCtx, footerData, gitRefreshed(lastCtx.cwd),
-      { mcp: mcpServers, subagents: [...children.values()] });
+      { mcp: mcpServers, subagents: [...children.values()], configRevision });
     if (snapshotEquals(snapshot, next)) return;
     snapshot = next;
     snapshotDirty = true;
@@ -1944,10 +2098,10 @@ export default function pengusShell(pi: ExtensionAPI): void {
       { component: root, basis: 0, grow: 1, shrink: 1, minSize: 1 },
       {
         component: buildPanel(() => liveTheme ?? theme, () => snapshot),
-        basis: PANEL_WIDTH,
+        basis: shellConfig.panelWidth,
         grow: 0,
         shrink: 0,
-        visible: (viewport) => viewport.width >= MIN_WIDTH_FOR_PANEL,
+        visible: (viewport) => viewport.width >= shellConfig.minWidthForPanel,
       },
     ]);
     tui.setLayoutRoot(myRoot);
@@ -1955,11 +2109,16 @@ export default function pengusShell(pi: ExtensionAPI): void {
 
   pi.on("session_start", (_event, ctx) => {
     lastCtx = ctx;
+    shellConfig = loadShellConfig(join(getAgentDir(), "pengus-shell.json"), (keys) => {
+      if (ctx.hasUI) ctx.ui.notify(`pengus-shell: bad config value(s) ${keys.join(", ")} — defaults kept`, "warning");
+    });
+    configRevision += 1;
     refreshSnapshot();
     if (ctx.mode !== "tui") return;
     copyButtons ??= installCopyButtons({
       getTui: () => liveTui,
       getTheme: () => liveTheme ?? ctx.ui.theme,
+      getTintRatio: () => shellConfig.bubbleTintRatio,
       isEnabled: () => true,
     });
     const factory = (tui: TUI, theme: Theme): Component => {
@@ -1967,7 +2126,7 @@ export default function pengusShell(pi: ExtensionAPI): void {
       liveTheme = theme;
       paintBackground(tui);
       ensureWrapped(tui, theme);
-      return buildHeader(theme, () => snapshot);
+      return buildHeader(theme, () => snapshot, () => ({ running, pulsePhase }));
     };
     ctx.ui.setHeader(factory);
     ctx.ui.setFooter((_tui, theme, data) => {
@@ -1990,8 +2149,9 @@ export default function pengusShell(pi: ExtensionAPI): void {
     ctx.ui.setEditorComponent((tui, editorTheme, keybindings) => boxedEditor(
       editorBase !== undefined
         ? editorBase(tui, editorTheme, keybindings)
-        : new CustomEditor(tui, editorTheme, keybindings, { embedWorkingStatus: true }),
+        : new CustomEditor(tui, editorTheme, keybindings),
       () => liveTheme ?? ctx.ui.theme,
+      () => shellConfig.bubbleTintRatio,
     ));
     timer ??= setInterval(() => {
       // Keep panel data fresh (git subprocesses coalesce) and re-assert the
