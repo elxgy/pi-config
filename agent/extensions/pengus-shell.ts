@@ -38,6 +38,7 @@ import {
   backgroundAnsi,
   Box,
   compositeTuiLine,
+  colorToHex,
   getCapabilities,
   getCellDimensions,
   getImageDimensions,
@@ -661,10 +662,10 @@ function buildStrip(
           continue;
         }
         if (entry.id === "interrupt") {
-          // opencode's tab pulse: background-tinted cells (same size, brightness
-          // is the intensity), a coast-eased front plus a second front parked
-          // until the first is half done, and a run envelope that attacks in
-          // over 450ms and fades out over 500ms.
+          // opencode's tab pulse: per-cell intensity from a coast-eased front
+          // (plus a second front parked until the first is half done) times a
+          // run envelope; the intensity picks a square glyph size and mixes
+          // the accent into the cell, so empty cells stay empty.
           const now = Date.now();
           const fading = !state.running && now - state.wave.end < WAVE_RELEASE_MS;
           if (state.running || fading) {
@@ -682,10 +683,12 @@ function buildStrip(
                 intensity = Math.max(intensity, intensityAt(index, frontAt((cycles + 0.5) % 1), WAVE_HEAD, WAVE_TAIL));
               }
               intensity *= level;
-              cells.push(intensity <= 0.02
+              const glyph = intensity >= 0.7 ? "■" : intensity >= 0.35 ? "▪" : intensity >= 0.12 ? "▫" : " ";
+              cells.push(glyph === " "
                 ? " "
-                : backgroundAnsi(mixColors(parseColor(BG), theme.colors.accent, intensity * WAVE_PEAK),
-                    theme.getColorMode()) + " \x1b[0m");
+                : styleTextWithAnsi(glyph,
+                    colorToHex(mixColors(parseColor(BG), theme.colors.accent, intensity * WAVE_PEAK)),
+                    undefined, {}));
             }
             segments.push(cells.join("") + " " + theme.fg("text", "esc") + theme.fg("dim", " interrupt"));
           }
