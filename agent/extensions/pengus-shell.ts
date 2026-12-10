@@ -2230,6 +2230,142 @@ function genericResult(result: ToolResult, theme: Theme, context: RenderContext)
   return new Text(output ? theme.fg("toolOutput", output) : "", 0, 0);
 }
 
+// ---------------------------------------------------------------- questions view
+// ask_user_question gets its own view: the compact generic path dumps the
+// questions as indented JSON walls and shows a JSON fragment as the collapsed
+// row's detail. This keeps the row grammar (one dim line at rest, structured
+// card expanded) and wraps every text at its own width.
+
+type QuestionOptionShape = { label?: string; description?: string };
+type QuestionShape = { question?: string; header?: string; options?: QuestionOptionShape[] };
+type AnswerShape = {
+  questionIndex?: number;
+  question?: string;
+  kind?: string;
+  answer?: string | null;
+  selected?: string[];
+  notes?: string;
+};
+type QuestionDetails = {
+  answers?: AnswerShape[];
+  cancelled?: boolean;
+  globalNote?: string;
+};
+
+interface WrappedLine { indent: number; text: string; color: ThemeColor }
+
+/** One card of pre-indented lines, each wrapped with a hanging indent. */
+class WrappedCard implements Component {
+  constructor(private readonly lines: WrappedLine[], private readonly getTheme: () => Theme) {}
+
+  render(width: number): string[] {
+    const theme = this.getTheme();
+    const rows: string[] = [];
+    for (const line of this.lines) {
+      const pad = " ".repeat(line.indent);
+      const wrapped = line.text
+        ? wrapTextWithAnsi(theme.fg(line.color, line.text), Math.max(4, width - line.indent))
+        : [""];
+      rows.push(...wrapped.map((part) => pad + part));
+    }
+    return rows;
+  }
+
+  invalidate(): void {}
+}
+
+function questionSummary(result: ToolResult): string {
+  const details = result.details as QuestionDetails | undefined;
+  if (details?.cancelled) return "cancelled";
+  const labels = (details?.answers ?? [])
+    .map((answer) => answer.kind === "multi" ? (answer.selected ?? []).join(", ") : answer.answer ?? "")
+    .filter(Boolean);
+  if (labels.length === 0) return "asked";
+  return truncateToWidth(labels.join("; "), 60, "…");
+}
+
+function questionRenderers(running: Map<string, RowState | undefined>): ToolRenderers {
+  return {
+    renderShell: "self",
+    renderCall(args, theme, context) {
+      const row = rowState(context);
+      const questions = Array.isArray((args ?? {}).questions)
+        ? ((args ?? {}).questions as QuestionShape[])
+        : [];
+      if (context.expanded) {
+        const lines: WrappedLine[] = [{ indent: 0, text: "Questions", color: "accent" }];
+        questions.forEach((question, index) => {
+          lines.push({ indent: 0, text: `${index + 1}. ${question.question ?? ""}`, color: "text" });
+          for (const option of question.options ?? []) {
+            lines.push({ indent: 4, text: `○ ${option.label ?? ""}`, color: "text" });
+            if (option.description) lines.push({ indent: 7, text: option.description, color: "muted" });
+          }
+        });
+        return new WrappedCard(lines, () => theme);
+      }
+      if (context.executionStarted) row.startedAt ??= Date.now();
+      const live = context.executionStarted && context.isPartial && !context.isError
+        && running.has(context.toolCallId);
+      if (live) {
+        running.set(context.toolCallId, row);
+        if (!row.pulse) {
+          row.pulseBright = true;
+          row.pulse = setInterval(() => {
+            row.pulseBright = !row.pulseBright;
+            context.invalidate();
+          }, 1000);
+          row.pulse.unref();
+        }
+      } else {
+        stopRowPulse(row);
+      }
+      const detail = `${questions.length} question${questions.length === 1 ? "" : "s"}`;
+      const pad = " ".repeat(context.outputPad);
+      if (live) {
+        const elapsed = row.startedAt === undefined ? "" : ` ${formatElapsed(Date.now() - row.startedAt)}`;
+        const glyph: ThemeColor = row.pulseBright === false ? "dim" : "accent";
+        return liveLines(() => [pad + theme.fg(glyph, GLYPHS.toolCall) + " "
+          + theme.fg("dim", `Running questions…${elapsed}`)], theme);
+      }
+      return stableLines(() => {
+        const summary = row.doneSummary === undefined ? "" : theme.fg("dim", " — ") + row.doneSummary;
+        return [pad + theme.fg("dim", GLYPHS.toolCall) + " " + theme.fg("dim", "Questions")
+          + theme.fg("dim", ` (${detail})`) + summary];
+      }, theme);
+    },
+
+    renderResult(result, options, theme, context) {
+      const row = rowState(context);
+      const partial = options.isPartial && !context.isError;
+      if (!partial || context.isError) stopRowPulse(row);
+      if (context.expanded) {
+        const details = result.details as QuestionDetails | undefined;
+        const lines: WrappedLine[] = [];
+        for (const answer of details?.answers ?? []) {
+          lines.push({ indent: 0, text: answer.question ?? "", color: "text" });
+          const value = answer.kind === "multi" ? (answer.selected ?? []).join(", ") : answer.answer ?? "";
+          lines.push({ indent: 4, text: value ? `→ ${value}` : "→ (typed answer)", color: "success" });
+          if (answer.notes) lines.push({ indent: 7, text: `note: ${answer.notes}`, color: "muted" });
+        }
+        if (details?.globalNote) lines.push({ indent: 0, text: `Global note: ${details.globalNote}`, color: "muted" });
+        if (details?.cancelled && lines.length === 0) lines.push({ indent: 0, text: "Cancelled", color: "warning" });
+        return new WrappedCard(lines, () => theme);
+      }
+      if (!partial) {
+        const summary = context.isError ? summarizeError(result) : questionSummary(result);
+        const coloured = theme.fg(context.isError ? "error" : "dim", summary);
+        // renderCall draws the collapsed row ahead of renderResult in the same
+        // pass, so a fresh summary needs one more pass to reach it.
+        if (row.doneSummary !== coloured) {
+          row.doneSummary = coloured;
+          context.invalidate();
+        }
+      }
+      return stableLines(() => [], theme);
+    },
+  };
+}
+
 function createCompactRenderers(
   toolName: string,
   native: ToolRenderers | undefined,
@@ -2360,6 +2496,7 @@ function registerCompactToolViews(pi: ExtensionAPI): void {
     const native = next();
     // Builtins keep the renderers builtin-tool-renderer.ts registered.
     if (BUILTIN_TOOL_NAMES.has(toolName)) return native;
+    if (toolName === "ask_user_question") return questionRenderers(running);
     return createCompactRenderers(toolName, native, running);
   });
 }
@@ -2494,6 +2631,28 @@ export default function pengusShell(pi: ExtensionAPI): void {
     tui.terminal.write(escapeSequence(`]11;${BG}\x1b\\`));
   };
 
+  // Kitty-encodes tool-result images at a fixed widthCells (default 60); inside
+  // a narrower transcript column or card the overlay spills past the card edge
+  // and breaks the rows around it. Follow the real available width instead.
+  let lastImageWidth = 0;
+  const syncImageWidth = (tui: TUI): void => {
+    const columns = tui.terminal.columns;
+    const panelVisible = columns >= shellConfig.minWidthForPanel;
+    const transcript = columns - (panelVisible ? shellConfig.panelWidth + PANEL_GAP : 0);
+    const target = Math.max(8, transcript - 4); // card padding + safety margin
+    if (target === lastImageWidth) return;
+    lastImageWidth = target;
+    const walk = (node: { children?: unknown[] }): void => {
+      for (const child of node.children ?? []) {
+        const candidate = child as { children?: unknown[]; setImageWidthCells?: (width: number) => void };
+        if (typeof candidate.setImageWidthCells === "function") candidate.setImageWidthCells(target);
+        if (Array.isArray(candidate.children)) walk(candidate);
+      }
+    };
+    const transcriptView = innerRoot instanceof VStack ? innerRoot.children[0] : undefined;
+    if (transcriptView instanceof ScrollView) walk(transcriptView);
+  };
+
   const ensureWrapped = (tui: TUI, theme: Theme): void => {
     if (!isViewportTui(tui)) return; // regular mode has no layout root
     const root = tui.getMountedRoots()[0];
@@ -2537,6 +2696,7 @@ export default function pengusShell(pi: ExtensionAPI): void {
       liveTheme = theme;
       paintBackground(tui);
       ensureWrapped(tui, theme);
+      syncImageWidth(tui);
       return buildHeader(theme, () => snapshot, () => ({ running, pulsePhase }));
     };
     ctx.ui.setHeader(factory);
@@ -2572,6 +2732,7 @@ export default function pengusShell(pi: ExtensionAPI): void {
       if (liveTui.getMountedRoots()[0] !== myRoot) {
         lastCtx?.ui.setHeader(factory);
       }
+      syncImageWidth(liveTui);
     }, REASSERT_MS);
     timer.unref();
   });

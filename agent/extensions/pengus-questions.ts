@@ -566,7 +566,13 @@ class QuestionView implements Component {
     const items = [
       ...question.options.map((option, index) => ({
         value: `option:${index}`,
-        label: `${question.multiSelect ? selected.has(index) ? "✓" : "○" : ""} ${option.label}`.trim(),
+        // Cap the label so SelectList's same-line description column keeps a
+        // readable width; full labels stay visible in the review screen and
+        // in the transcript card.
+        label: truncateToWidth(
+          `${question.multiSelect ? selected.has(index) ? "✓" : "○" : ""} ${option.label}`.trim(),
+          34, "…",
+        ),
         description: option.description,
       })),
       {
