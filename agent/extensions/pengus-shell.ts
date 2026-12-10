@@ -693,6 +693,15 @@ class ShellEditor extends CustomEditor {
   }
 }
 
+// inner renders every line with symmetric paddingX; strip exactly that left
+// padding and the invisible right padding so centering measures the ink, not
+// pi's inset. Leading spaces beyond the padding are real indent and stay.
+function stripComposerPadding(line: string, padCount: number): string {
+  const pad = " ".repeat(padCount);
+  const stripped = line.startsWith(pad) ? line.slice(pad.length) : line.replace(/^\s+/, "");
+  return stripped.replace(/\s+$/, "");
+}
+
 function boxedEditor(inner: EditorComponent, getTheme: () => Theme, getTintRatio: () => number): EditorComponent {
   const innerFields = inner as EditorFieldBag;
   // Inset the text one cell inside the fill. Pi uses the same padding for cursor and mouse placement.
@@ -712,6 +721,8 @@ function boxedEditor(inner: EditorComponent, getTheme: () => Theme, getTintRatio
   let inputRows: Array<number | undefined> = [];
   let contentWidth = 0;
   let leftInset = 0;
+  let textOffset = 0; // horizontal centering offset of the input text lines
+  let textBottom = 0; // inner line index of the bottom rule (exclusive bound)
   const boxed: EditorComponent = {
     render(width: number): string[] {
       const theme = getTheme();
@@ -728,7 +739,24 @@ function boxedEditor(inner: EditorComponent, getTheme: () => Theme, getTintRatio
       // The native bottom rule separates the editable rows from its completion list.
       const bottom = lines.lastIndexOf(inner.bottomRow);
       if (bottom < 1) return lines.map(paintCard);
-      const menu = lines.slice(bottom + 1);
+      // Center the input text block in the card: the borders and the completion
+      // menu keep their place, and every text line gets the SAME offset so
+      // multi-line structure survives; handleMouse subtracts it for clicks.
+      textBottom = bottom;
+      const padCount = typeof innerFields.getPaddingX === "function"
+        ? innerFields.getPaddingX() ?? COMPOSER_PADDING : COMPOSER_PADDING;
+      let maxInk = 0;
+      for (let index = 1; index < bottom; index += 1) {
+        maxInk = Math.max(maxInk, visibleWidth(stripComposerPadding(lines[index], padCount)));
+      }
+      textOffset = Math.max(0, Math.floor((contentWidth - maxInk) / 2));
+      const centered = lines.map((line, index) => {
+        if (index === 0 || index >= bottom) return line;
+        const stripped = stripComposerPadding(line, padCount);
+        return " ".repeat(textOffset) + stripped
+          + " ".repeat(Math.max(0, contentWidth - textOffset - visibleWidth(stripped)));
+      });
+      const menu = centered.slice(bottom + 1);
       const menuBg = tintedPanelBg(theme, 0.55);
       const selectedBg = tintedCardBg(theme, Math.max(0.18, getTintRatio()));
       const hasSpacer = width >= 26;
@@ -741,9 +769,9 @@ function boxedEditor(inner: EditorComponent, getTheme: () => Theme, getTintRatio
       return [
         ...menu.map((line) => outerPad + fillRow(line,
           sanitizeStatus(line).startsWith("→ ") ? selectedBg : menuBg, contentWidth)),
-        ...lines.slice(0, bottom).map(paintCard),
+        ...centered.slice(0, bottom).map(paintCard),
         ...(hasSpacer ? [paintCard("")] : []),
-        paintCard(lines[bottom]),
+        paintCard(centered[bottom]),
       ];
     },
     invalidate(): void { inner.invalidate(); },
@@ -753,7 +781,8 @@ function boxedEditor(inner: EditorComponent, getTheme: () => Theme, getTintRatio
     handleMouse(event: TuiMouseEvent): TuiMouseEventResult | undefined {
       const y = inputRows[event.y];
       if (y === undefined) return;
-      return innerFields.handleMouse?.({ ...event, y, x: event.x - leftInset,
+      const offset = y > 0 && y < textBottom ? textOffset : 0;
+      return innerFields.handleMouse?.({ ...event, y, x: event.x - leftInset - offset,
         width: contentWidth, height: inputRows.length - (inputRows.includes(undefined) ? 1 : 0) });
     },
   };
