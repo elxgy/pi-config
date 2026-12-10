@@ -46,6 +46,8 @@ Requirements: Linux/macOS, Node.js ≥ 22 with npm, `git`.
 
 Re-running is safe: files are overwritten from the repo, your `auth.json` and sessions are never touched. A stale `~/.config/mcp/mcp.json` (retired pi-mcp-adapter location) is backed up once and removed.
 
+Install side effects worth knowing: `pi install` runs npm against a foreign manifest and prunes the managed release's own `node_modules`, so the script restores the release from its lockfile before every package install and once more after; `typebox` and `@earendil-works` are symlinked into `extensions/node_modules` so tool imports and LSP resolve; the pi-tui dist patches are re-applied; and `scripts/check-pi.mjs` runs last as an advisory (reported, never fails the install).
+
 **Terminal requirement:** the kengus background paint travels as an OSC 11 sequence, which tmux swallows unless `~/.tmux.conf` has `set -g allow-passthrough on` (already set on this machine; outside tmux no config is needed).
 
 ## After install
@@ -53,6 +55,7 @@ Re-running is safe: files are overwritten from the repo, your `auth.json` and se
 1. `pi` → `/login` — provider auth (API keys/subscriptions) is deliberately **not** in this repo.
 2. `/model` → Ctrl+S — save your startup default.
 3. `pi list` — confirm packages; `pi update --all` later.
+4. Restart pi — extensions and skills load at session start, not on config reload.
 
 ## Local tools
 
@@ -77,6 +80,8 @@ agent/          # dropped into ~/.pi/agent/
   extensions/pengus-todo/  extensions/pengus-ui/  extensions/pi-basalt-phases/
   vault/profiles/{project,study}.md
   skills/{teach,probe,learn-*}
+  skills/{ui-craft,gpg-push-guard,worktree-handoff,
+          project-setup,clean-code-testing}   # ported from OpenBot
 scripts/{check-pi.mjs,patch-pi-tui.cjs}
 config/pi-lens.json
 install.sh
