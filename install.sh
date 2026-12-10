@@ -125,6 +125,14 @@ done < <(node -e '
   (j.packages||[]).forEach(x=>console.log(typeof x==="string"?x:x.source));
 ' "$AGENT_DIR/settings.json")
 
+# 5a. pi install can prune the managed release's own node_modules (a package
+#     install runs npm against a foreign manifest). Restore from the lockfile.
+MANAGED_REL="$AGENT_DIR/install/releases/$(cat "$AGENT_DIR/install/current-version" 2>/dev/null)"
+if [ ! -e "$MANAGED_REL/node_modules/@earendil-works/pi-coding-agent" ] && [ -f "$MANAGED_REL/package.json" ]; then
+  log "Restoring pruned release node_modules ($MANAGED_REL)..."
+  (cd "$MANAGED_REL" && npm install --no-audit --no-fund >/dev/null)
+fi
+
 # 5b. Link the managed runtime packages for tools that resolve imports outside Pi.
 RELEASE_NODE_MODULES="$(ls -d "$AGENT_DIR"/install/releases/*/node_modules 2>/dev/null | sort -V | tail -1 || true)"
 mkdir -p "$AGENT_DIR/extensions/node_modules"
