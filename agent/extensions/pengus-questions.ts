@@ -5,7 +5,6 @@ import {
   Markdown,
   mixColors,
   SelectList,
-  styleTextWithAnsi,
   truncateToWidth,
   visibleWidth,
   wrapTextWithAnsi,
@@ -144,8 +143,11 @@ export function normalizeQuestionParams(params: Params): Params {
 function normalizeText(value: string): string {
   return value
     .replace(/\r\n?/g, "\n")
+    // eslint-disable-next-line no-control-regex
     .replace(/\x1b\][^\x07]*(?:\x07|\x1b\\)/g, "")
+    // eslint-disable-next-line no-control-regex
     .replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, "")
+    // eslint-disable-next-line no-control-regex
     .replace(/[\x00-\x08\x0b-\x1f\x7f-\x9f]/g, "");
 }
 
@@ -453,9 +455,13 @@ async function runRpcQuestionnaire(ctx: ExtensionContext, params: Params, open: 
     const doneIndex = options.length + 1;
     let custom: string | null = null;
     while (!open.signal?.aborted) {
-      const choices = question.multiSelect
-        ? [...options.map((option, index) => `${selected.has(index) ? "[x]" : "[ ]"} ${option}`), "Type something.", "Done"]
-        : [...options, "Type something."];
+      let choices: string[];
+      if (question.multiSelect) {
+        choices = options.map((option, index) => `${selected.has(index) ? "[x]" : "[ ]"} ${option}`);
+        choices.push("Type something.", "Done");
+      } else {
+        choices = [...options, "Type something."];
+      }
       const choice = await ctx.ui.select(title, choices, dialogOptions);
       const index = choice === undefined ? -1 : choices.indexOf(choice);
       if (index < 0) return { answers, cancelled: true };
@@ -519,8 +525,8 @@ function runTuiQuestionnaire(ctx: ExtensionContext, params: Params, open: OpenQu
     // instead of the compositor dock, and the transcript stays visible.
     overlay: true,
     overlayOptions: () => ({
-      width: Math.max(48, Math.min((modalTui?.terminal.columns ?? 100) - 10, 112)),
-      minWidth: 48,
+      width: Math.max(64, Math.min((modalTui?.terminal.columns ?? 100) - 6, 128)),
+      minWidth: 64,
       margin: 1,
     }),
     blocked: { kind: "question", message: "Waiting for an answer to a question" },
@@ -537,6 +543,8 @@ class QuestionView implements Component {
   private review = false;
   private editorMode: "custom" | "note" | "global" | undefined;
   private activeListOffset = 0;
+  private currentItems: Array<{ value: string; label: string; description?: string }> = [];
+  private rowHits: Array<{ start: number; end: number; value: string }> = [];
   private readonly markdownTheme = getMarkdownTheme();
   private readonly previews: Array<Markdown | undefined>;
   private result?: Result;
@@ -574,23 +582,24 @@ class QuestionView implements Component {
 
   private createList(question: Question, selected: Set<number>): SelectList {
     const items = [
-      ...question.options.map((option, index) => ({
-        value: `option:${index}`,
-        // Cap the label so SelectList's same-line description column keeps a
-        // readable width; full labels stay visible in the review screen and
-        // in the transcript card.
-        label: truncateToWidth(
-          `${question.multiSelect ? selected.has(index) ? "✓" : "○" : ""} ${option.label}`.trim(),
-          34, "…",
-        ),
-        description: option.description,
-      })),
+      ...question.options.map((option, index) => {
+        let marker = "";
+        if (question.multiSelect) marker = selected.has(index) ? "✓" : "○";
+        return {
+          value: `option:${index}`,
+          // Capped so SelectList keeps a readable secondary column; full labels
+          // survive in the review screen and the transcript card.
+          label: truncateToWidth(`${marker} ${option.label}`.trim(), 34, "…"),
+          description: option.description,
+        };
+      }),
       {
         value: CUSTOM_VALUE,
         label: "Type something.",
         description: "Enter a custom answer",
       },
     ];
+    this.currentItems = items;
     const list = new SelectList(items, 6, {
       selectedPrefix: (text) => this.theme.fg("accent", text),
       selectedText: (text) => this.theme.fg("accent", text),
@@ -613,8 +622,8 @@ class QuestionView implements Component {
 
   render(width: number): readonly string[] {
     const lineLimit = Math.max(6, this.tui.terminal.rows - 3);
+    this.rowHits = [];
     const lines: string[] = [];
-    lines.push(this.paint(`ASK  ${this.review ? "Review" : `${this.activeQuestion + 1}/${this.params.questions.length}  ${this.params.questions[this.activeQuestion]?.header ?? ""}`}`, width, "title"));
     lines.push(this.paint("", width));
     if (this.editorMode) {
       lines.push(...this.renderEditor(width));
@@ -623,19 +632,35 @@ class QuestionView implements Component {
     } else {
       lines.push(...this.renderQuestion(width));
     }
-    const footer = this.editorMode
-      ? "enter save  ·  esc back"
-      : this.review
-        ? "enter submit  ·  n global note  ·  tab questions  ·  esc cancel"
-        : `${this.params.questions[this.activeQuestion]?.multiSelect ? "space toggle  ·  " : ""}enter choose  ·  tab next  ·  n notes  ·  esc cancel`;
+    let footer: string;
+    if (this.editorMode) footer = "enter save  ·  esc back";
+    else if (this.review) footer = "enter submit  ·  n global note  ·  tab questions  ·  esc cancel";
+    else footer = `${this.params.questions[this.activeQuestion]?.multiSelect ? "space toggle  ·  " : ""}enter choose  ·  tab next  ·  n notes  ·  esc cancel`;
     lines.push(this.paint(footer, width, "footer"));
-    return lines.length > lineLimit ? lines.slice(0, lineLimit) : lines;
+    const title = `ASK  ${this.review ? "Review" : `${this.activeQuestion + 1}/${this.params.questions.length}  ${this.params.questions[this.activeQuestion]?.header ?? ""}`}`;
+    const inner = lines.length > lineLimit - 2 ? lines.slice(0, lineLimit - 2) : lines;
+    return this.box(title, inner, width);
+  }
+
+  /** The modal chrome: title in the top border, tinted fill between the sides. */
+  private box(title: string, rows: string[], width: number): string[] {
+    const theme = this.theme;
+    const edge = (text: string) => theme.fg("borderAccent", text);
+    const titleText = ` ${title} `;
+    const out: string[] = [
+      edge("╭") + theme.fg("text", theme.bold(titleText))
+        + edge("─".repeat(Math.max(0, width - 2 - titleText.length))) + edge("╮"),
+    ];
+    for (const row of rows) out.push(edge("│") + row + edge("│"));
+    out.push(edge("╰") + edge("─".repeat(Math.max(0, width - 2))) + edge("╯"));
+    return out;
   }
 
   private renderQuestion(width: number): string[] {
     const question = this.params.questions[this.activeQuestion];
     if (!question) return [];
-    const questionLines = wrapTextWithAnsi(this.theme.fg("text", question.question), width - 6);
+    const innerWidth = width - 4;
+    const questionLines = wrapTextWithAnsi(this.theme.fg("text", question.question), innerWidth - 2);
     const rows = [...questionLines.map((line) => this.paint(`  ${line}`, width))];
     rows.push(this.paint("", width));
 
@@ -644,30 +669,29 @@ class QuestionView implements Component {
     const preview = selected?.value.startsWith("option:")
       ? question.options[Number(selected.value.slice("option:".length))]?.preview
       : undefined;
-    if (preview && width >= 88) {
-      // paint() swallows three columns (its indent plus the rail) before the
-      // value, so the composite left│right line must fit width - 6, not width.
-      const splitWidth = width - 6;
-      const leftWidth = Math.floor(splitWidth * 0.42);
-      const rightWidth = splitWidth - leftWidth - 1;
-      const listLines = list?.render(leftWidth) ?? [];
-      const markdown = new Markdown(preview, 1, 0, this.markdownTheme, {
+    // Own thing instead of SelectList's same-line descriptions: every option
+    // gets a label row and its description wrapped beneath, so nothing can
+    // be cut at the right edge however long the text is.
+    for (const item of this.currentItems) {
+      const isSelected = selected?.value === item.value;
+      const start = rows.length;
+      rows.push(this.paint(`${isSelected ? "→ " : "   "}${item.label}`, width, isSelected ? "selected" : "normal"));
+      if (item.description) {
+        rows.push(...wrapTextWithAnsi(this.theme.fg("muted", item.description), innerWidth - 5)
+          .map((line) => this.paint(`     ${line}`, width, "caption")));
+      }
+      this.rowHits.push({ start, end: rows.length, value: item.value });
+    }
+    if (preview) {
+      rows.push(this.paint("", width));
+      rows.push(this.paint("Preview", width, "caption"));
+      const markdown = new Markdown(preview, 0, 0, this.markdownTheme, {
         color: (text) => this.theme.fg("text", text),
       });
-      const previewLines = markdown.render(rightWidth - 2);
-      const count = Math.max(listLines.length, previewLines.length);
-      for (let index = 0; index < count; index += 1) {
-        const left = truncateToWidth(listLines[index] ?? "", leftWidth, "", true);
-        const right = truncateToWidth(previewLines[index] ?? "", rightWidth, "", true);
-        rows.push(this.paint(`${left}${this.theme.fg("dim", "│")}${right}`, width));
-      }
-    } else {
-      rows.push(...(list?.render(width - 8) ?? []).map((line) => this.paint(`  ${line}`, width)));
-      if (preview) rows.push(this.paint("  Preview", width, "caption"));
+      rows.push(...markdown.render(innerWidth - 2).map((line) => this.paint(`  ${line}`, width)));
     }
-
     const note = this.notes.get(this.activeQuestion);
-    if (note) rows.push(this.paint(`  Note saved  ·  ${truncateToWidth(note.replace(/\s+/g, " "), width - 22, "…")}`, width, "caption"));
+    if (note) rows.push(this.paint(`  Note saved  ·  ${truncateToWidth(note.replace(/\s+/g, " "), innerWidth - 18, "…")}`, width, "caption"));
     return rows;
   }
 
@@ -680,9 +704,16 @@ class QuestionView implements Component {
     }
     const missing = this.params.questions.filter((_, index) => !this.answers.has(index)).length;
     rows.push(this.paint("", width));
-    rows.push(this.paint(missing > 0
-      ? `Submitting leaves ${missing} question${missing === 1 ? "" : "s"} unanswered.`
-      : "All questions answered.", width, missing > 0 ? "warning" : "caption"));
+    let status: string;
+    let statusStyle: "warning" | "caption";
+    if (missing > 0) {
+      status = `Submitting leaves ${missing} question${missing === 1 ? "" : "s"} unanswered.`;
+      statusStyle = "warning";
+    } else {
+      status = "All questions answered.";
+      statusStyle = "caption";
+    }
+    rows.push(this.paint(status, width, statusStyle));
     if (this.globalNote) rows.push(this.paint(`Global note saved  ·  ${truncateToWidth(this.globalNote.replace(/\s+/g, " "), width - 22, "…")}`, width, "caption"));
     rows.push(this.paint("", width));
     rows.push(this.paint("Submit answers", width, "selected"));
@@ -692,8 +723,9 @@ class QuestionView implements Component {
   private globalNote = "";
 
   private renderEditor(width: number): string[] {
-    const label = this.editorMode === "custom" ? "Your answer"
-      : this.editorMode === "global" ? "Note for the whole questionnaire" : "Note for this answer";
+    let label = "Note for this answer";
+    if (this.editorMode === "custom") label = "Your answer";
+    else if (this.editorMode === "global") label = "Note for the whole questionnaire";
     const rows = [this.paint(label, width, "section")];
     rows.push(...this.editor.render(width - 4).map((line) => this.paint(`  ${line}`, width)));
     return rows;
@@ -711,7 +743,7 @@ class QuestionView implements Component {
             questionIndex: this.activeQuestion,
             question: question.question,
             kind: "multi",
-            selected: [...previous].sort().map((index) => question.options[index]?.label ?? "").filter(Boolean),
+            selected: [...previous].sort((a, b) => a - b).map((index) => question.options[index]?.label ?? "").filter(Boolean),
             answer: text.trim() ? text : null,
             ...(this.notes.get(this.activeQuestion) ? { notes: this.notes.get(this.activeQuestion) } : {}),
           });
@@ -738,8 +770,10 @@ class QuestionView implements Component {
 
   private openEditor(mode: "custom" | "note" | "global"): void {
     this.editorMode = mode;
-    this.editor.setText(mode === "note" ? this.notes.get(this.activeQuestion) ?? ""
-      : mode === "global" ? this.globalNote : "");
+    let text = "";
+    if (mode === "note") text = this.notes.get(this.activeQuestion) ?? "";
+    else if (mode === "global") text = this.globalNote;
+    this.editor.setText(text);
     this.tui.requestRender();
   }
 
@@ -771,7 +805,10 @@ class QuestionView implements Component {
         });
         return;
       }
-      if (data === "n") return this.openEditor("global");
+      if (data === "n") {
+        this.openEditor("global");
+        return;
+      }
       if (data === "q" || this.keybindings.matches(data, "tui.input.tab")) {
         this.review = false;
         this.activeQuestion = 0;
@@ -780,7 +817,10 @@ class QuestionView implements Component {
       return;
     }
 
-    if (data === "n") return this.openEditor("note");
+    if (data === "n") {
+      this.openEditor("note");
+      return;
+    }
     if (data === "q" && this.activeQuestion === this.params.questions.length - 1) {
       this.review = true;
       this.tui.requestRender();
@@ -841,7 +881,7 @@ class QuestionView implements Component {
       questionIndex: this.activeQuestion,
       question: question.question,
       kind: "multi",
-      selected: [...selected].sort().map((index) => question.options[index]?.label ?? "").filter(Boolean),
+      selected: [...selected].sort((a, b) => a - b).map((index) => question.options[index]?.label ?? "").filter(Boolean),
       answer: null,
       ...(this.notes.get(this.activeQuestion)?.trim() ? { notes: this.notes.get(this.activeQuestion) } : {}),
     });
@@ -864,37 +904,34 @@ class QuestionView implements Component {
   }
 
   handleMouse(event: TuiMouseEvent): TuiMouseEventResult | undefined {
-    if (this.editorMode) return this.editor.handleMouse(event);
+    if (this.editorMode) return this.editor.handleMouse({ ...event, x: Math.max(0, event.x - 3), y: Math.max(0, event.y - 2) });
     if (this.review) return undefined;
     const list = this.lists[this.activeQuestion];
     if (!list) return undefined;
     const question = this.params.questions[this.activeQuestion];
-    const listStart = 4;
-    const listEvent = { ...event, x: Math.max(0, event.x - 2), y: event.y - listStart, width: event.width - 4, height: event.height - listStart };
-    const result = list.handleMouse(listEvent);
-    if (result?.handled && event.type === "click" && question && !question.multiSelect) {
-      const selected = list.getSelectedItem();
-      if (selected?.value === CUSTOM_VALUE) this.openEditor("custom");
-      else if (selected?.value.startsWith("option:")) {
-        const index = Number(selected.value.slice("option:".length));
-        this.storeAnswer(normalizeSingleAnswer(question, this.activeQuestion, index));
-        this.advance();
-      }
-    } else if (result?.handled && question?.multiSelect && event.type === "click") {
-      const selected = list.getSelectedItem();
-      if (selected?.value.startsWith("option:")) {
-        const index = Number(selected.value.slice("option:".length));
-        const selections = this.multiSelections.get(this.activeQuestion) ?? new Set<number>();
-        if (selections.has(index)) selections.delete(index);
-        else selections.add(index);
-        this.multiSelections.set(this.activeQuestion, selections);
-        const next = this.createList(question, selections);
-        next.setSelectedIndex(index);
-        this.lists[this.activeQuestion] = next;
-        this.tui.requestRender();
-      }
+    if (!question) return undefined;
+    // +1: the modal's top border is row 0.
+    const hit = this.rowHits.find((row) => event.y >= row.start + 1 && event.y < row.end + 1);
+    if (!hit) return undefined;
+    if (event.type !== "click") return { handled: true, render: false };
+    const index = this.currentItems.findIndex((item) => item.value === hit.value);
+    if (index >= 0) list.setSelectedIndex(index);
+    if (question.multiSelect && hit.value.startsWith("option:")) {
+      const selections = this.multiSelections.get(this.activeQuestion) ?? new Set<number>();
+      if (selections.has(index)) selections.delete(index);
+      else selections.add(index);
+      this.multiSelections.set(this.activeQuestion, selections);
+      const next = this.createList(question, selections);
+      next.setSelectedIndex(index);
+      this.lists[this.activeQuestion] = next;
+      this.tui.requestRender();
+    } else if (hit.value === CUSTOM_VALUE) {
+      this.openEditor("custom");
+    } else if (hit.value.startsWith("option:")) {
+      this.storeAnswer(normalizeSingleAnswer(question, this.activeQuestion, index));
+      this.advance();
     }
-    return result;
+    return { handled: true, render: true };
   }
 
   invalidate(): void {
@@ -902,7 +939,7 @@ class QuestionView implements Component {
     for (const preview of this.previews) preview?.invalidate();
   }
 
-  private paint(text: string, width: number, style: "title" | "section" | "footer" | "warning" | "selected" | "caption" = "normal"): string {
+  private paint(text: string, width: number, style: "title" | "section" | "footer" | "warning" | "selected" | "caption" | "normal" = "normal"): string {
     let value = text;
     if (style === "title") value = this.theme.fg("text", this.theme.bold(text));
     else if (style === "section") value = this.theme.fg("accent", this.theme.bold(text));
@@ -911,13 +948,13 @@ class QuestionView implements Component {
     else if (style === "selected") value = this.theme.fg("accent", this.theme.bold(text));
     else if (style === "caption") value = this.theme.fg("muted", text);
     else value = this.theme.fg("text", text);
-    const railInset = width >= 26 ? 2 : 0;
-    const fillWidth = Math.max(0, width - railInset - 1);
+    // The box owns the border and one padding column per side; paint fills
+    // what is left between them.
+    const fillWidth = Math.max(0, width - 4);
     const bg = backgroundAnsi(mixColors(this.theme.colors.userMessageBg, this.theme.colors.accent, 0.08), this.theme.getColorMode());
-    const clipped = truncateToWidth(`   ${value}`, fillWidth, "…");
+    const clipped = truncateToWidth(value, fillWidth, "…");
     const padding = " ".repeat(Math.max(0, fillWidth - visibleWidth(clipped)));
-    const body = fillAnsiResets(clipped + padding, bg);
-    return " ".repeat(railInset) + this.theme.fg("accent", "▎") + styleTextWithAnsi(body, undefined, bg, {});
+    return fillAnsiResets(clipped + padding, bg);
   }
 }
 

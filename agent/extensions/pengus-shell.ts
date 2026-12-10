@@ -79,6 +79,7 @@ import { homedir } from "node:os";
 import { basename, isAbsolute, join, relative, sep } from "node:path";
 
 const BG = "#16161D"; // kengus bg
+const BG_DIM = "#0D0D11"; // kengus bg × 0.6 — the terminal layer behind an open modal
 const REASSERT_MS = 1500;
 const GIT_REFRESH_MS = 2000;
 const PULSE_MS = 500; // header spinner cadence
@@ -2289,9 +2290,8 @@ function questionRenderers(running: Map<string, RowState | undefined>): ToolRend
     renderShell: "self",
     renderCall(args, theme, context) {
       const row = rowState(context);
-      const questions = Array.isArray((args ?? {}).questions)
-        ? ((args ?? {}).questions as QuestionShape[])
-        : [];
+      const callArgs = (args ?? {}) as Args;
+      const questions = Array.isArray(callArgs.questions) ? callArgs.questions as QuestionShape[] : [];
       if (context.expanded) {
         const lines: WrappedLine[] = [{ indent: 0, text: "Questions", color: "accent" }];
         questions.forEach((question, index) => {
@@ -2813,6 +2813,14 @@ export default function pengusShell(pi: ExtensionAPI): void {
   // pi-lens publishes analysis results on the shared bus; its widget is off,
   // so this row is the panel's view of code health. A malformed payload keeps
   // the last good state (the reducer returns undefined).
+  // Dim the terminal background while the questionnaire modal is open, so the
+  // modal reads as a layer above the transcript instead of another panel.
+  pi.events.on("rpiv:ask-user:blocked", (payload) => {
+    if (liveTui === undefined) return;
+    const active = (payload as { active?: boolean } | undefined)?.active === true;
+    liveTui.terminal.write(escapeSequence(`]11;${active ? BG_DIM : BG}\x1b\\`));
+  });
+
   pi.events.on(LENS_ANALYSIS_CHANNEL, (payload) => {
     const reduced = reduceLensPayload(payload);
     if (reduced !== undefined) lensState = reduced;
