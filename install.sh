@@ -142,6 +142,37 @@ if [ -n "$RELEASE_NODE_MODULES" ] && [ -d "$RELEASE_NODE_MODULES/@earendil-works
   done
 fi
 
+# 5d. pi-tui: gate compositeTuiLine's image passthrough on rect intersection so
+# a side panel beside a transcript image still paints its row. Releases are
+# immutable, so the hunk is re-applied on every install.
+if [ -n "$RELEASE_NODE_MODULES" ] && [ -f "$RELEASE_NODE_MODULES/@earendil-works/pi-tui/dist/tui.js" ]; then
+  node - "$RELEASE_NODE_MODULES/@earendil-works/pi-tui/dist/tui.js" <<'NODE'
+const fs = require("node:fs");
+const file = process.argv[2];
+const src = fs.readFileSync(file, "utf8");
+const old = `export function compositeTuiLine(baseLine, overlayLine, startCol, overlayWidth, totalWidth) {
+    if (isImageLine(baseLine))
+        return baseLine;`;
+const patched = `export function compositeTuiLine(baseLine, overlayLine, startCol, overlayWidth, totalWidth) {
+    if (isImageLine(baseLine)) {
+        // Passthrough exists so overlays do not erase images; gate it on the
+        // overlay actually intersecting the image rect, so a sibling column
+        // (e.g. a side panel beside a transcript image) still paints its row.
+        const extent = getImageLineExtent(baseLine);
+        if (extent === undefined || (startCol < extent.endCol && extent.startCol < startCol + overlayWidth))
+            return baseLine;
+    }`;
+if (!src.includes(patched)) {
+  if (!src.includes(old)) {
+    console.error("pi-tui tui.js: expected compositeTuiLine hunk not found");
+    process.exit(1);
+  }
+  fs.writeFileSync(file, src.replace(old, patched));
+  console.log("pi-tui: compositeTuiLine image-passthrough gate applied");
+}
+NODE
+fi
+
 log "Done."
 echo
 echo "Next steps:"
