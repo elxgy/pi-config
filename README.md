@@ -28,12 +28,14 @@ Requirements: Linux/macOS, Node.js ≥ 22 with npm, `git`.
 | `~/.pi/agent/extensions/vault.ts` | `/vault` knowledge-vault working set: link a vault, create typed "spaces", inject the space's schema + rules per turn |
 | `~/.pi/agent/vault/profiles/*.md` | declarative space profiles (`project`, `study`) — add a domain by writing markdown, no code |
 | `~/.pi/agent/extensions/builtin-tool-renderer.ts` | compact call/result rendering for the built-in tools (`read`, `grep`, `find`, `ls`, `bash`, `edit`, `write`) — same tools, same behavior, nicer output |
-| `~/.pi/agent/extensions/pengus-shell.ts` | the pi chrome: kengus background paint, a live side panel (session, model + thinking, context bar, tokens, cost, git, todo/queue), slim header, telemetry notify, copy buttons, compact tool view for extension/MCP tools — replaces pi-open-tui and `/dash` |
+| `~/.pi/agent/extensions/pengus-shell.ts` | the pi chrome: kengus background paint, a live side panel (session, model + thinking, context bar, tokens, cost, git, todo, statuses), slim header, telemetry notify, copy buttons, compact tool view for extension/MCP tools — replaces pi-open-tui and `/dash` |
 | `~/.pi/agent/skills/*` | teach / probe / learn-profile / learn-verify / learn-visual (one-to-one tutoring skills) |
 | `~/.config/mcp/mcp.json` | context7 MCP server (no status icon) |
 | pi packages | `pi-web-access`, `pi-subagents`, `pi-lens`, `pi-simplify`, `pi-mcp-adapter`, `rpiv-todo`, `rpiv-ask-user-question`, `SoL-Pi` |
 
 Re-running is safe: files are overwritten from the repo, your `auth.json` and sessions are never touched. An existing `~/.config/mcp/mcp.json` is backed up first.
+
+**Terminal requirement:** the kengus background paint travels as an OSC 11 sequence, which tmux swallows unless `~/.tmux.conf` has `set -g allow-passthrough on` (already set on this machine; outside tmux no config is needed).
 
 ## After install
 
