@@ -75,9 +75,6 @@ const REASSERT_MS = 1500;
 const GIT_REFRESH_MS = 2000;
 const PULSE_MS = 500; // footer strip interrupt-state pulse
 const PULSE_DOTS = 8;
-// The layout slices the panel to the frame, so a full-height column renders
-// content plus filler rows on every line.
-const PANEL_FILLER_LINES = 80;
 const LABEL_WIDTH = 9; // widest row label ("SUBAGENTS")
 const BAR_WIDTH = 10;
 
@@ -100,7 +97,6 @@ const GLYPHS = {
   latency: "\u{F252}",
   stall: "\u{F071}",
   toolCall: "●",
-  toolResult: "└",
 };
 
 // ---------------------------------------------------------------- chrome plumbing
@@ -453,7 +449,6 @@ function buildStrip(
 type EditorFieldBag = {
   onSubmit?: EditorComponent["onSubmit"];
   onChange?: EditorComponent["onChange"];
-  borderColor?: EditorComponent["borderColor"];
   addToHistory?: EditorComponent["addToHistory"];
   insertTextAtCursor?: EditorComponent["insertTextAtCursor"];
   getExpandedText?: EditorComponent["getExpandedText"];
@@ -480,11 +475,22 @@ function boxedEditor(inner: EditorComponent, getTheme: () => Theme): EditorCompo
   // padding moves the text clear of the bar; handleMouse and the cursor
   // overflow column account for paddingX internally, so they stay exact.
   innerFields.setPaddingX?.(1);
+  // pi repaints the editor's top/bottom rules with the thinking-level border
+  // colour on every level change; the card grammar has no rules, so own the
+  // property here and blank the ─ glyphs to spaces — the line heights stay,
+  // the fill block floats without a frame. Blanking (not repainting fg/bg:
+  // userMessageBg is a background slot, fg() throws on it) keeps glyphs that
+  // carry their own fg, like the working status, intact.
+  (inner as { borderColor?: (text: string) => string }).borderColor =
+    (text) => text.replaceAll("─", " ");
   const boxed: EditorComponent = {
     render(width: number): string[] {
+      const theme = getTheme();
       const lines = inner.render(width);
-      const bar = getTheme().fg("accent", "▎");
-      return lines.map((line) => compositeTuiLine(line, bar, 0, 1, width));
+      // opencode's card grammar: filled block + one accent column, no framing
+      // rules. The fill is the user-message tone; borderColor below blanks
+      // the inner rules so only the fill and the bar read.
+      return lines.map((line) => withAccentColumn(theme.bg("userMessageBg", line), theme, width));
     },
     invalidate(): void { inner.invalidate(); },
     getText(): string { return inner.getText(); },
@@ -501,7 +507,8 @@ function boxedEditor(inner: EditorComponent, getTheme: () => Theme): EditorCompo
   const boxedFields = boxed as EditorFieldBag;
   // pi assigns these on the factory editor after the call; forward them so the
   // inner editor still fires submit/onChange from its own key handling.
-  for (const key of ["onSubmit", "onChange", "borderColor", "disableSubmit"] as const) {
+  // borderColor is excluded: boxedEditor owns it (see above).
+  for (const key of ["onSubmit", "onChange", "disableSubmit"] as const) {
     Object.defineProperty(boxed, key, {
       get: () => innerFields[key],
       set: (value: EditorFieldBag[typeof key]) => { innerFields[key] = value; },
@@ -520,13 +527,20 @@ function boxedEditor(inner: EditorComponent, getTheme: () => Theme): EditorCompo
     });
   }
   for (const key of ["addToHistory", "insertTextAtCursor", "getExpandedText",
-    "getCursor", "setAutocompleteProvider", "setPaddingX", "setAutocompleteMaxVisible",
+    "getCursor", "setAutocompleteProvider", "setAutocompleteMaxVisible",
     "setWorkingStatusIndicator"] as const) {
     const method = innerFields[key];
     if (typeof method === "function") {
       boxedFields[key] = method.bind(inner) as EditorFieldBag[typeof key];
     }
   }
+  // pi re-copies the settings paddingX (default 0) onto every editor it
+  // creates and on every padding change; unclamped that would slide the first
+  // grapheme back under the accent bar, so forwarded writes keep one column
+  // of padding clear.
+  boxedFields.setPaddingX = (padding: number): void => {
+    innerFields.setPaddingX?.(Math.max(1, padding));
+  };
   if (typeof innerFields.setWorkingStatusIndicator === "function") {
     boxedFields.embedWorkingStatus = true;
   }
@@ -592,21 +606,25 @@ function mcpStatusColor(status: string): ThemeColor {
   return "dim";
 }
 
+/** opencode's single left accent column; the user bubble and the editor card share it. */
+function withAccentColumn(line: string, theme: Theme, width: number): string {
+  return compositeTuiLine(line, theme.fg("accent", "▎"), 0, 1, width);
+}
+
 function buildPanel(
   getTheme: () => Theme | undefined,
   getData: () => PanelData | undefined,
-  getRows: () => number,
 ): Component {
   return {
     render(width: number): string[] {
       const theme = getTheme();
       if (theme === undefined) return [];
-      const border = theme.fg("dim", "┃");
       const data = getData();
-      // Border column + one space + label + one space; the rest is the value.
+      // opencode's panel: no border column — a 2-space indent, the label and
+      // the value; separation below the last row is plain background.
       const valueWidth = Math.max(0, width - 2 - LABEL_WIDTH - 1);
       const row = (label: string, value: string): string =>
-        `${border} ${theme.fg("dim", label.padEnd(LABEL_WIDTH).slice(0, LABEL_WIDTH))} ${value}`;
+        `  ${theme.fg("dim", label.padEnd(LABEL_WIDTH).slice(0, LABEL_WIDTH))} ${value}`;
       const lines: string[] = [];
       if (data !== undefined) {
         const clip = (text: string): string => truncateToWidth(text, valueWidth);
@@ -632,13 +650,12 @@ function buildPanel(
           // opencode style: an MCP heading, then bullet + name left and the
           // connection state right-aligned across the full panel width.
           lines.push(row("MCP", ""));
-          const inner = Math.max(0, width - 2);
           for (const server of data.mcp) {
             const color = mcpStatusColor(server.status);
             const name = `${theme.fg(color, "•")} ${theme.fg("text", server.name)}`;
             const state = theme.fg(color, server.status);
-            const gap = Math.max(1, inner - 2 - visibleWidth(name) - visibleWidth(state));
-            lines.push(`${border}  ${name}${" ".repeat(gap)}${state}`);
+            const gap = Math.max(1, width - 2 - visibleWidth(name) - visibleWidth(state));
+            lines.push(`  ${name}${" ".repeat(gap)}${state}`);
           }
         }
         lines.push(row("SUBAGENTS", data.subagents.length === 0
@@ -648,11 +665,6 @@ function buildPanel(
           ? theme.fg("dim", "—")
           : clip(theme.fg("text", data.queue.join(" · ")))));
       }
-      const filler = `${border} ${" ".repeat(Math.max(0, width - 2))}`;
-      // Terminals taller than PANEL_FILLER_LINES would lose the ┃ column
-      // below it; pad to the live terminal height (80 rows as fallback).
-      const fillerTarget = Math.max(getRows(), PANEL_FILLER_LINES);
-      while (lines.length < fillerTarget) lines.push(filler);
       return lines.map((line) => truncateToWidth(line, width));
     },
     invalidate() {},
@@ -1413,11 +1425,10 @@ function installCopyButtons(options: {
       }
       const theme = options.getTheme();
       // opencode's accent bar down the user bubble's left edge.
-      const bar = theme.fg("accent", "▎");
       if (nativeLines.length < 2 || col < 1 || typeof this.text !== "string") {
         cancelStalePress(this, []);
         userRegions.delete(this);
-        return nativeLines.map((line) => compositeTuiLine(line, bar, 0, 1, width));
+        return nativeLines.map((line) => withAccentColumn(line, theme, width));
       }
       // The last row is the bubble's bottom padding, so the label never shares a row with a code-block label.
       const row = nativeLines.length - 1;
@@ -1427,7 +1438,7 @@ function installCopyButtons(options: {
         && cached.region.row === row && cached.region.col === col && cached.region.text === this.text) {
         return cached.lines;
       }
-      const lines = nativeLines.map((line) => compositeTuiLine(line, bar, 0, 1, width));
+      const lines = nativeLines.map((line) => withAccentColumn(line, theme, width));
       lines[row] = compositeTuiLine(lines[row] ?? "", button, col, LABEL.length, width);
       const region = { row, col, width: LABEL.length, text: this.text };
       cancelStalePress(this, [region]);
@@ -1513,8 +1524,10 @@ interface RowState {
   callCard?: Box;
   callCardBottom?: Spacer;
   resultCard?: Box;
-  hasResult?: boolean;
   startedAt?: number;
+  // Pre-coloured done summary, stashed by renderResult and folded into the
+  // collapsed single line renderCall draws (opencode: one dim row at rest).
+  doneSummary?: string;
   pulse?: ReturnType<typeof setInterval>;
   pulseBright?: boolean;
 }
@@ -1759,32 +1772,26 @@ function createCompactRenderers(
         row.callCard.addChild(row.callCardBottom);
         return row.callCard;
       }
-      let color: ThemeColor;
-      if (context.isError) color = "error";
-      else if (context.isPartial) color = live && row.pulseBright !== false ? "accent" : "dim";
-      else color = "success";
-      const titleColor = context.isPartial || context.isError ? "toolTitle" : "dim";
+      // At rest opencode shows one dim row per tool: the glyph pulses while
+      // the tool runs and the row folds in the result summary once done.
       const callArgs = (args ?? {}) as Args;
       const detail = sanitizeStatus(genericDetail(callArgs, context.cwd));
       const pad = " ".repeat(context.outputPad);
-      return (context.isPartial ? liveLines : stableLines)(() => {
-        const title = titleColor === "dim" ? label : theme.bold(label);
-        const detailColor: ThemeColor = context.isPartial || context.isError ? "muted" : "dim";
-        const call = pad + theme.fg(color, GLYPHS.toolCall) + " " + theme.fg(titleColor, title)
-          + (detail ? theme.fg(detailColor, `(${detail})`) : "");
-        // Pi does not call renderResult until the tool provides its first result.
-        if (live && !row.hasResult) {
-          const elapsed = row.startedAt === undefined ? "" : ` ${formatElapsed(Date.now() - row.startedAt)}`;
-          const gutter = `${pad}  ${theme.fg("dim", GLYPHS.toolResult)}  `;
-          return [call, gutter + theme.fg("warning", `Running…${elapsed}`)];
-        }
-        return [call];
+      if (live) {
+        const elapsed = row.startedAt === undefined ? "" : ` ${formatElapsed(Date.now() - row.startedAt)}`;
+        const glyph: ThemeColor = row.pulseBright === false ? "dim" : "accent";
+        return liveLines(() => [pad + theme.fg(glyph, GLYPHS.toolCall) + " "
+          + theme.fg("dim", `Running ${label.toLowerCase()}…${elapsed}`)], theme);
+      }
+      return stableLines(() => {
+        const summary = row.doneSummary === undefined ? "" : theme.fg("dim", " — ") + row.doneSummary;
+        return [pad + theme.fg("dim", GLYPHS.toolCall) + " " + theme.fg("dim", label)
+          + (detail ? theme.fg("dim", ` (${detail})`) : "") + summary];
       }, theme);
     },
 
     renderResult(result, options, theme, context) {
       const row = rowState(context);
-      row.hasResult = true;
       const partial = options.isPartial && !context.isError;
       if (!options.isPartial || context.isError) stopRowPulse(row);
       if (context.expanded || feedCollapsedNative(row, options.isPartial, context.isError)) {
@@ -1802,21 +1809,21 @@ function createCompactRenderers(
         row.resultCard.addChild(new Spacer(1));
         return row.resultCard;
       }
-      const pad = " ".repeat(context.outputPad);
       const duration = context.durationMs !== undefined ? ` · ${formatElapsed(context.durationMs)}` : "";
-      let summary: string;
-      if (partial) summary = "";
-      else if (context.isError) summary = summarizeError(result);
-      else summary = summarizeGeneric(result, duration);
-      return (partial ? liveLines : stableLines)(() => {
-        const gutter = `${pad}  ${theme.fg("dim", GLYPHS.toolResult)}  `;
-        if (partial) {
-          const elapsed = row.startedAt === undefined ? "" : ` ${formatElapsed(Date.now() - row.startedAt)}`;
-          return [gutter + theme.fg("warning", `Running…${elapsed}`)];
+      if (!partial) {
+        const summary = context.isError ? summarizeError(result) : summarizeGeneric(result, duration);
+        const coloured = theme.fg(context.isError ? "error" : "dim", summary);
+        // renderCall draws the collapsed row ahead of renderResult in the same
+        // pass, so a fresh summary needs one more pass (invalidate re-runs
+        // updateDisplay) to reach it; the equality guard ends the recursion.
+        if (row.doneSummary !== coloured) {
+          row.doneSummary = coloured;
+          context.invalidate();
         }
-        if (context.isError) return [gutter + theme.fg("error", summary)];
-        return [gutter + theme.fg("dim", summary)];
-      }, theme);
+      }
+      // The collapsed call row owns the single dim line; the result text only
+      // surfaces on expand, where the native card above takes over.
+      return stableLines(() => [], theme);
     },
   };
 }
@@ -1931,8 +1938,7 @@ export default function pengusShell(pi: ExtensionAPI): void {
     myRoot = new HStack([
       { component: root, basis: 0, grow: 1, shrink: 1, minSize: 1 },
       {
-        component: buildPanel(() => liveTheme ?? theme, () => snapshot,
-          () => liveTui?.terminal.rows ?? PANEL_FILLER_LINES),
+        component: buildPanel(() => liveTheme ?? theme, () => snapshot),
         basis: PANEL_WIDTH,
         grow: 0,
         shrink: 0,

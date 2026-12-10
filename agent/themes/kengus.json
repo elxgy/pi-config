@@ -40,7 +40,7 @@
     "selectedBg": "active",
     "searchMatchBg": "searchBg",
     "searchMatchText": "cyan",
-    "userMessageBg": "surface",
+    "userMessageBg": "editorBg",
     "userMessageText": "",
     "customMessageBg": "editorBg",
     "customMessageText": "",
