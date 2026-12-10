@@ -414,6 +414,9 @@ function buildStrip(
         }
         segments.push(theme.fg("text", fmtCost(data.totals.cost))
           + theme.fg("dim", ` · ${fmtTokens(data.totals.totalTokens)} tok`));
+        // Last data segment: the first one a narrow strip drops. The strip
+        // and the panel read the same snapshot, so a visible GIT row with no
+        // git here is truncation by priority, not divergent data.
         if (data.git !== null) segments.push(gitText(data.git, theme));
       }
       const hints = theme.fg("text", "ctrl+p") + theme.fg("dim", " model")
@@ -454,21 +457,29 @@ type EditorFieldBag = {
   addToHistory?: EditorComponent["addToHistory"];
   insertTextAtCursor?: EditorComponent["insertTextAtCursor"];
   getExpandedText?: EditorComponent["getExpandedText"];
+  getCursor?: () => { line: number; col: number };
   setAutocompleteProvider?: EditorComponent["setAutocompleteProvider"];
   setPaddingX?: EditorComponent["setPaddingX"];
   setAutocompleteMaxVisible?: EditorComponent["setAutocompleteMaxVisible"];
   setWorkingStatusIndicator?: (indicator: unknown) => void;
   embedWorkingStatus?: boolean;
+  disableSubmit?: boolean;
   // app-level key wiring pi copies onto the factory editor by duck typing
   actionHandlers?: Map<unknown, () => void>;
   onEscape?: () => void;
   onCtrlD?: () => void;
   onPasteImage?: () => void;
   onExtensionShortcut?: (data: string) => boolean;
+  handleMouse?: (event: TuiMouseEvent) => TuiMouseEventResult | undefined;
 };
 
 function boxedEditor(inner: EditorComponent, getTheme: () => Theme): EditorComponent {
   const innerFields = inner as EditorFieldBag;
+  // The accent bar below covers column 0; with the editor's default paddingX
+  // of 0 the first grapheme of the text would sit under it. One column of
+  // padding moves the text clear of the bar; handleMouse and the cursor
+  // overflow column account for paddingX internally, so they stay exact.
+  innerFields.setPaddingX?.(1);
   const boxed: EditorComponent = {
     render(width: number): string[] {
       const lines = inner.render(width);
@@ -479,11 +490,18 @@ function boxedEditor(inner: EditorComponent, getTheme: () => Theme): EditorCompo
     getText(): string { return inner.getText(); },
     setText(text: string): void { inner.setText(text); },
     handleInput(data: string): void { inner.handleInput(data); },
+    // The TUI dispatches mouse by layout position; without this the clicks
+    // fall through to text selection instead of positioning the cursor. The
+    // bar shifts nothing, so this is a pure forwarding adapter — no
+    // coordinate transform needed.
+    handleMouse(event: TuiMouseEvent): TuiMouseEventResult | undefined {
+      return innerFields.handleMouse?.(event);
+    },
   };
   const boxedFields = boxed as EditorFieldBag;
   // pi assigns these on the factory editor after the call; forward them so the
   // inner editor still fires submit/onChange from its own key handling.
-  for (const key of ["onSubmit", "onChange", "borderColor"] as const) {
+  for (const key of ["onSubmit", "onChange", "borderColor", "disableSubmit"] as const) {
     Object.defineProperty(boxed, key, {
       get: () => innerFields[key],
       set: (value: EditorFieldBag[typeof key]) => { innerFields[key] = value; },
@@ -502,7 +520,7 @@ function boxedEditor(inner: EditorComponent, getTheme: () => Theme): EditorCompo
     });
   }
   for (const key of ["addToHistory", "insertTextAtCursor", "getExpandedText",
-    "setAutocompleteProvider", "setPaddingX", "setAutocompleteMaxVisible",
+    "getCursor", "setAutocompleteProvider", "setPaddingX", "setAutocompleteMaxVisible",
     "setWorkingStatusIndicator"] as const) {
     const method = innerFields[key];
     if (typeof method === "function") {
@@ -512,6 +530,13 @@ function boxedEditor(inner: EditorComponent, getTheme: () => Theme): EditorCompo
   if (typeof innerFields.setWorkingStatusIndicator === "function") {
     boxedFields.embedWorkingStatus = true;
   }
+  // TuiAltScreen.shouldDeferViewportInput reads the focused component's
+  // capturesViewportInput (the base Editor returns true while the autocomplete
+  // menu is open); without this the wrapper reports undefined and page keys
+  // scroll the transcript instead of moving the open menu.
+  Object.defineProperty(boxed, "capturesViewportInput", {
+    get: () => (inner as { capturesViewportInput?: boolean }).capturesViewportInput,
+  });
   Object.defineProperty(boxed, "focused", {
     get: () => (inner as { focused?: boolean }).focused,
     set: (value: boolean | undefined) => { (inner as { focused?: boolean }).focused = value; },
@@ -570,6 +595,7 @@ function mcpStatusColor(status: string): ThemeColor {
 function buildPanel(
   getTheme: () => Theme | undefined,
   getData: () => PanelData | undefined,
+  getRows: () => number,
 ): Component {
   return {
     render(width: number): string[] {
@@ -623,7 +649,10 @@ function buildPanel(
           : clip(theme.fg("text", data.queue.join(" · ")))));
       }
       const filler = `${border} ${" ".repeat(Math.max(0, width - 2))}`;
-      while (lines.length < PANEL_FILLER_LINES) lines.push(filler);
+      // Terminals taller than PANEL_FILLER_LINES would lose the ┃ column
+      // below it; pad to the live terminal height (80 rows as fallback).
+      const fillerTarget = Math.max(getRows(), PANEL_FILLER_LINES);
+      while (lines.length < fillerTarget) lines.push(filler);
       return lines.map((line) => truncateToWidth(line, width));
     },
     invalidate() {},
@@ -1644,7 +1673,7 @@ function statusBg(theme: Theme, context: RenderContext): (text: string) => strin
   return (text) => theme.bg(bg, text);
 }
 
-function stopPulse(row: RowState): void {
+function stopRowPulse(row: RowState): void {
   if (row.pulse) clearInterval(row.pulse);
   row.pulse = undefined;
 }
@@ -1715,7 +1744,7 @@ function createCompactRenderers(
           row.pulse.unref();
         }
       } else {
-        stopPulse(row);
+        stopRowPulse(row);
       }
       if (showNative(context) && row.nativeCall) {
         if (nativeShell === "self") return row.nativeCall;
@@ -1757,7 +1786,7 @@ function createCompactRenderers(
       const row = rowState(context);
       row.hasResult = true;
       const partial = options.isPartial && !context.isError;
-      if (!options.isPartial || context.isError) stopPulse(row);
+      if (!options.isPartial || context.isError) stopRowPulse(row);
       if (context.expanded || feedCollapsedNative(row, options.isPartial, context.isError)) {
         row.nativeResult = renderNativeResult(result, options, theme, nativeContext(context, row, row.nativeResult));
       }
@@ -1797,11 +1826,11 @@ function registerCompactToolViews(pi: ExtensionAPI): void {
   pi.on("tool_execution_start", (event) => { running.set(event.toolCallId, undefined); });
   pi.on("tool_execution_end", (event) => {
     const row = running.get(event.toolCallId);
-    if (row) stopPulse(row);
+    if (row) stopRowPulse(row);
     running.delete(event.toolCallId);
   });
   pi.on("session_shutdown", () => {
-    for (const row of running.values()) if (row) stopPulse(row);
+    for (const row of running.values()) if (row) stopRowPulse(row);
     running.clear();
   });
   pi.registerToolRenderer((toolName, next) => {
@@ -1902,7 +1931,8 @@ export default function pengusShell(pi: ExtensionAPI): void {
     myRoot = new HStack([
       { component: root, basis: 0, grow: 1, shrink: 1, minSize: 1 },
       {
-        component: buildPanel(() => liveTheme ?? theme, () => snapshot),
+        component: buildPanel(() => liveTheme ?? theme, () => snapshot,
+          () => liveTui?.terminal.rows ?? PANEL_FILLER_LINES),
         basis: PANEL_WIDTH,
         grow: 0,
         shrink: 0,
@@ -1939,7 +1969,8 @@ export default function pengusShell(pi: ExtensionAPI): void {
       }), theme);
     });
     // Accent-boxed editor: wrap whatever editor pi or another extension
-    // configured (captured once per process) or pi's default CustomEditor.
+    // configured (captured once per extension load; extensions reload on
+    // session replacement) or pi's default CustomEditor.
     const configuredEditor = ctx.ui.getEditorComponent();
     if (!editorBaseCaptured) {
       editorBaseCaptured = true;
@@ -2008,7 +2039,6 @@ export default function pengusShell(pi: ExtensionAPI): void {
       ? servers.map((server) => ({ name: String(server.name), status: String(server.status) }))
       : null;
     refreshSnapshot();
-    nudge();
   });
   const childLabel = (payload: SubagentEventPayload): string => {
     const description = typeof payload.description === "string" ? payload.description.trim() : "";
@@ -2023,13 +2053,11 @@ export default function pengusShell(pi: ExtensionAPI): void {
     if (!id) return;
     children.set(id, childLabel(event));
     refreshSnapshot();
-    nudge();
   });
   pi.events.on(SUBAGENT_COMPLETE_CHANNEL, (payload) => {
     const id = String(((payload ?? {}) as SubagentEventPayload).id ?? "");
     if (!id || !children.delete(id)) return;
     refreshSnapshot();
-    nudge();
   });
   pi.events.on(SUBAGENT_LIFECYCLE_CHANNEL, (payload) => {
     const event = (payload ?? {}) as SubagentEventPayload;
@@ -2038,7 +2066,6 @@ export default function pengusShell(pi: ExtensionAPI): void {
     if (event.status === "started") children.set(id, childLabel(event));
     else if (!children.delete(id)) return;
     refreshSnapshot();
-    nudge();
   });
 
   pi.on("agent_start", (event) => {
