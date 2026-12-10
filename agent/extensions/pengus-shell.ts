@@ -3,7 +3,7 @@
 // servers, running subagents, statuses), a slim header and an opencode-style
 // footer strip (interrupt state, counts, context, model, cost, git, key hints)
 // with accent-bordered user message and editor boxes. Ports pi-open-tui's good
-// parts: the telemetry notify on agent_settled, the copy buttons, and the
+// parts: the copy buttons and the
 // compact tool view for NON-builtin (extension/MCP) tools — builtins stay with
 // builtin-tool-renderer.ts.
 //
@@ -18,30 +18,22 @@
 // the extension event bus.
 
 import type {
-  AgentSettledEvent,
-  AgentStartEvent,
-  EditorFactory,
   ExtensionAPI,
   ExtensionContext,
-  MessageEndEvent,
-  MessageStartEvent,
-  MessageUpdateEvent,
   ReadonlyFooterDataProvider,
   Theme,
   ThemeBg,
   ThemeColor,
-  ToolExecutionStartEvent,
   ToolRenderers,
-  TurnEndEvent,
-  TurnStartEvent,
 } from "@earendil-works/pi-coding-agent";
 import {
   copyToClipboard, CustomEditor, getAgentDir, ToolExecutionComponent, UserMessageComponent,
 } from "@earendil-works/pi-coding-agent";
 import type { MarkdownTransformContext } from "@earendil-works/pi-coding-agent";
 import type { AssistantMessage, Usage } from "@earendil-works/pi-ai";
-import { replayFromBranch } from "./pengus-todo/state/replay.ts";
+import { replayFromBranch, replaySoLPlan } from "./pengus-todo/state/replay.ts";
 import { selectTodoSidebar } from "./pengus-todo/state/selectors.ts";
+import { modalBackdrop, SHELL_MODAL } from "./pengus-ui/modal.ts";
 import {
   backgroundAnsi,
   Box,
@@ -52,6 +44,9 @@ import {
   HStack,
   Image,
   imageFallback,
+  isKeyRelease,
+  isKeyRepeat,
+  matchesKey,
   Markdown,
   mixColors,
   parseColor,
@@ -76,12 +71,11 @@ import {
 } from "@earendil-works/pi-tui";
 import { execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { readFileSync } from "node:fs";
+import { closeSync, openSync, readFileSync, readSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, isAbsolute, join, relative, sep } from "node:path";
 
 const BG = "#16161D"; // kengus bg
-const BG_DIM = "#0D0D11"; // kengus bg × 0.6 — the terminal layer behind an open modal
 const REASSERT_MS = 1500;
 const GIT_REFRESH_MS = 2000;
 const PULSE_MS = 500; // header spinner cadence
@@ -209,21 +203,20 @@ let shellConfig: ShellConfig = defaultShellConfig();
 let configRevision = 0;
 
 const FLEET_STATUS_CHANNEL = "pengus-subagents:fleet/v1";
-const FLEET_STATUSES = new Set(["starting", "running", "stopping", "completed", "failed"]);
-// Completed runs leave the panel this long after they settle (15-30s window).
-const FLEET_FADE_MS = 20_000;
+const OPEN_FLEET_CHANNEL = "pengus-subagents:open/v1";
+const FLEET_STATUSES = new Set(["starting", "running", "stopping", "completed", "failed", "cancelled"]);
+const FLEET_FADE_MS = 1_500;
 
 type FleetRowView = {
   id: string;
   agent: string;
   task: string;
-  status: "starting" | "running" | "stopping" | "completed" | "failed";
+  status: "starting" | "running" | "stopping" | "completed" | "failed" | "cancelled";
   completedAt?: number;
 };
 
-const fleetFresh = (run: FleetRowView): boolean =>
-  run.status === "starting" || run.status === "running" || run.status === "stopping"
-  || (run.completedAt !== undefined && Date.now() - run.completedAt < FLEET_FADE_MS);
+const fleetActive = (run: FleetRowView): boolean =>
+  run.status === "starting" || run.status === "running" || run.status === "stopping";
 
 type FleetStatusPayload = {
   version?: unknown;
@@ -239,19 +232,13 @@ type FleetStatusPayload = {
 
 // Nerd Font glyphs (open-tui "nerd" icon mode).
 const GLYPHS = {
-  done: "\u{F00C}",
-  input: "\u{F093}",
-  output: "\u{F019}",
-  cost: "\u{F155}",
-  speed: "\u{F04C5}",
-  latency: "\u{F252}",
-  stall: "\u{F071}",
   toolCall: "●",
 };
 
 // ---------------------------------------------------------------- chrome plumbing
 
 type ViewportTui = TUI & {
+  readonly isFollowingOutput?: boolean;
   setLayoutRoot(component: Component | undefined): void;
   getMountedRoots(): readonly Component[];
 };
@@ -405,7 +392,7 @@ type PanelData = {
   configRevision: number; // bumps on every config load; equality-relevant
 };
 
-// One unit dialect everywhere (panel, strip, telemetry): uppercase K/M. The
+// One unit dialect everywhere (panel and strip): uppercase K/M. The
 // K branch stops just under the rounding boundary so 999950 reads 1.0M, not
 // 1000.0K.
 function fmtTokens(n: number): string {
@@ -421,7 +408,8 @@ function fmtCost(n: number): string {
 // Task state replays from compatible session entries, with live updates from pengus-todo.
 function todoCounts(ctx: ExtensionContext, live?: TodoStateEvent): TodoCounts | null {
   try {
-    if (live?.sessionId === ctx.sessionManager.getSessionId()) {
+    const plan = replaySoLPlan(ctx);
+    if (!plan && live?.sessionId === ctx.sessionManager.getSessionId()) {
       return {
         pending: live.pending,
         inProgress: live.inProgress,
@@ -431,7 +419,7 @@ function todoCounts(ctx: ExtensionContext, live?: TodoStateEvent): TodoCounts | 
         tasks: live.tasks,
       };
     }
-    const selection = selectTodoSidebar(replayFromBranch(ctx));
+    const selection = selectTodoSidebar(plan ?? replayFromBranch(ctx));
     const shown = selection.tasks.map((task) => ({
       id: task.id,
       subject: sanitizeStatus(task.subject),
@@ -580,12 +568,17 @@ function snapshotEquals(a: PanelData | undefined, b: PanelData): boolean {
 const SPINNER_FRAMES = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧"];
 
 function fleetLine(run: FleetRowView, theme: Theme, phase: number): string {
-  const active = run.status === "starting" || run.status === "running" || run.status === "stopping";
-  const glyph = active ? theme.fg("accent", SPINNER_FRAMES[phase % SPINNER_FRAMES.length])
-    : run.status === "failed" ? theme.fg("warning", GLYPHS.stall)
-    : theme.fg("success", GLYPHS.done);
-  const status = active ? run.status : run.status === "failed" ? "failed" : "done";
-  return `${glyph} ${run.agent} · ${status}`;
+  let glyph: string;
+  switch (run.status) {
+    case "running": glyph = theme.fg("accent", SPINNER_FRAMES[phase % SPINNER_FRAMES.length]); break;
+    case "starting": glyph = theme.fg("dim", "○"); break;
+    case "stopping": glyph = theme.fg("warning", "■"); break;
+    case "cancelled": glyph = theme.fg("dim", "×"); break;
+    case "failed": glyph = theme.fg("error", "✗"); break;
+    case "completed": glyph = theme.fg("success", "✓"); break;
+  }
+  const label = run.status === "completed" ? "done" : run.status === "cancelled" ? "stopped" : run.status;
+  return `${glyph} ${run.agent} · ${label}`;
 }
 
 function buildHeader(
@@ -696,6 +689,8 @@ function buildStrip(
 
 // pi's duck-typed editor extras (callbacks, autocomplete wiring, the embedded
 // working status, focus). All optional, so an EditorComponent fits structurally.
+type EditorFactory = NonNullable<Parameters<ExtensionContext["ui"]["setEditorComponent"]>[0]>;
+
 type EditorFieldBag = {
   onSubmit?: EditorComponent["onSubmit"];
   onChange?: EditorComponent["onChange"];
@@ -733,15 +728,22 @@ class ShellEditor extends CustomEditor {
 
 // Clipboard pastes land in the editor as a bare /tmp/pi-clipboard-*.png path.
 // Display-only chip: submit still sends the path, so the model reads the file.
-const CLIPBOARD_IMAGE_PATH = /\/[^\s]*pi-clipboard-[0-9a-f-]+\.(?:png|jpe?g|webp|gif)/i;
+const CLIPBOARD_IMAGE_PATH = /\/[^\s\x00-\x1f\x7f]*pi-clipboard-[0-9a-f-]+\.(?:png|jpe?g|webp|gif)(?=\s|\x1b|$)/gi;
 const imageChipCache = new Map<string, string>();
 function imageChip(filePath: string): string {
   const cached = imageChipCache.get(filePath);
   if (cached !== undefined) return cached;
   let chip = `🖼 ${basename(filePath)}`;
   try {
-    const head = readFileSync(filePath).subarray(0, 24);
-    if (head.length >= 24 && head[0] === 0x89 && head.subarray(1, 4).toString("ascii") === "PNG") {
+    const head = Buffer.alloc(24);
+    const fd = openSync(filePath, "r");
+    let bytesRead: number;
+    try {
+      bytesRead = readSync(fd, head);
+    } finally {
+      closeSync(fd);
+    }
+    if (bytesRead === head.length && head[0] === 0x89 && head.subarray(1, 4).toString("ascii") === "PNG") {
       const width = head.readUInt32BE(16);
       const height = head.readUInt32BE(20);
       if (width > 0 && height > 0) chip += ` (${width}×${height})`;
@@ -753,12 +755,16 @@ function imageChip(filePath: string): string {
   return chip;
 }
 function chipifyImages(line: string): string {
-  return CLIPBOARD_IMAGE_PATH.test(line)
-    ? line.replace(CLIPBOARD_IMAGE_PATH, (match) => imageChip(match))
-    : line;
+  return line.replace(CLIPBOARD_IMAGE_PATH, (match) =>
+    truncateToWidth(imageChip(match), visibleWidth(match), "…", true));
 }
 
-function boxedEditor(inner: EditorComponent, getTheme: () => Theme, getTintRatio: () => number): EditorComponent {
+function boxedEditor(
+  inner: EditorComponent,
+  getTheme: () => Theme,
+  getTintRatio: () => number,
+  openFleetAtEnd: () => boolean,
+): EditorComponent {
   const innerFields = inner as EditorFieldBag;
   // Flush cards: the accent bar takes column 0 and the text starts at column 1,
   // the same column transcript prose uses. Pi uses the same padding for cursor
@@ -817,7 +823,11 @@ function boxedEditor(inner: EditorComponent, getTheme: () => Theme, getTintRatio
     invalidate(): void { inner.invalidate(); },
     getText(): string { return inner.getText(); },
     setText(text: string): void { inner.setText(text); },
-    handleInput(data: string): void { inner.handleInput(data); },
+    handleInput(data: string): void {
+      if (matchesKey(data, "down") && !isKeyRelease(data) && !isKeyRepeat(data)
+        && inner.getText() === "" && !inner.capturesViewportInput && openFleetAtEnd()) return;
+      inner.handleInput(data);
+    },
     handleMouse(event: TuiMouseEvent): TuiMouseEventResult | undefined {
       const y = inputRows[event.y];
       if (y === undefined) return;
@@ -826,33 +836,26 @@ function boxedEditor(inner: EditorComponent, getTheme: () => Theme, getTintRatio
     },
   };
   const boxedFields = boxed as EditorFieldBag;
-  // pi assigns these on the factory editor after the call; forward them so the
-  // inner editor still fires submit/onChange from its own key handling.
-  // borderColor is excluded: boxedEditor owns it (see above).
-  for (const key of ["onSubmit", "onChange", "disableSubmit"] as const) {
+  const forwardEditorField = <K extends keyof EditorFieldBag>(key: K): void => {
     Object.defineProperty(boxed, key, {
       get: () => innerFields[key],
-      set: (value: EditorFieldBag[typeof key]) => { innerFields[key] = value; },
+      set: (value: EditorFieldBag[K]) => { innerFields[key] = value; },
     });
-  }
+  };
+  for (const key of ["onSubmit", "onChange", "disableSubmit"] as const) forwardEditorField(key);
   // pi copies its app-key wiring onto whatever the factory returns; forward it
   // so the inner CustomEditor keeps clear/exit, escape and the rest.
   Object.defineProperty(boxed, "actionHandlers", {
     get: () => innerFields.actionHandlers,
     set: (value: EditorFieldBag["actionHandlers"]) => { innerFields.actionHandlers = value; },
   });
-  for (const key of ["onEscape", "onCtrlD", "onPasteImage", "onExtensionShortcut"] as const) {
-    Object.defineProperty(boxed, key, {
-      get: () => innerFields[key],
-      set: (value: EditorFieldBag[typeof key]) => { innerFields[key] = value; },
-    });
-  }
+  for (const key of ["onEscape", "onCtrlD", "onPasteImage", "onExtensionShortcut"] as const) forwardEditorField(key);
   for (const key of ["addToHistory", "insertTextAtCursor", "getExpandedText",
     "getCursor", "getPaddingX", "setAutocompleteProvider", "setAutocompleteMaxVisible",
     "setWorkingStatusIndicator"] as const) {
     const method = innerFields[key];
     if (typeof method === "function") {
-      boxedFields[key] = method.bind(inner) as EditorFieldBag[typeof key];
+      Object.assign(boxedFields, { [key]: method.bind(inner) });
     }
   }
   // pi re-copies the settings paddingX (default 0) onto every editor it
@@ -946,8 +949,10 @@ function paintCardRow(line: string, theme: Theme, bg: string, leftInset: number,
 
 function fillRow(text: string, bg: string, width: number): string {
   // Pi's truncation and compositing insert resets inside rows with trailing padding.
-  const painted = text.replace(/\x1b\[(?:0?|49)m/g, (reset) => reset + bg);
-  return styleTextWithAnsi(painted + " ".repeat(Math.max(0, width - visibleWidth(text))), undefined, bg, {});
+  if (width < 1) return "";
+  const clipped = truncateToWidth(text, width, "…", true);
+  const painted = clipped.replace(/\x1b\[(?:0?|49)m/g, (reset) => reset + bg);
+  return styleTextWithAnsi(painted, undefined, bg, {});
 }
 
 /** Bubble/editor fill: the accent mixed into the user-message background so
@@ -1201,308 +1206,6 @@ function buildPanel(
   };
 }
 
-// ---------------------------------------------------------------- telemetry
-
-type TelemetryEvent =
-  | AgentStartEvent
-  | AgentSettledEvent
-  | TurnStartEvent
-  | MessageStartEvent
-  | MessageUpdateEvent
-  | MessageEndEvent
-  | ToolExecutionStartEvent
-  | TurnEndEvent;
-type AgentMessage = MessageStartEvent["message"];
-type AssistantMessageOfAgent = Extract<AgentMessage, { role: "assistant" }>;
-
-const STALL_THRESHOLD_MS = 1000;
-
-interface MessageTiming {
-  lastUpdateMs: number;
-  firstOutputMs: number | null;
-  inStall: boolean;
-}
-
-interface TurnTiming {
-  startMs: number;
-  firstTokenMs: number | null;
-  currentMessage: MessageTiming | null;
-  messages: AssistantMessageOfAgent[];
-  generationMs: number;
-  stallMs: number;
-  stallCount: number;
-}
-
-interface TurnTelemetry {
-  tps: number | null;
-  ttftMs: number;
-  totalMs: number;
-  inputTokens: number;
-  outputTokens: number;
-  cacheReadTokens: number;
-  stallMs: number;
-  stallCount: number;
-  rateUsdPerMTokens: number | null;
-  generationMs: number;
-  totalTokens: number;
-  costUsd: number;
-  measurementMs: number | null;
-}
-
-function isAssistantMessage(message: AgentMessage): message is AssistantMessageOfAgent {
-  return message.role === "assistant";
-}
-
-function round(value: number, decimals: number): number {
-  const factor = 10 ** decimals;
-  return Math.round(value * factor) / factor;
-}
-
-function finiteOrZero(value: unknown): number {
-  return typeof value === "number" && Number.isFinite(value) ? value : 0;
-}
-
-function formatInputBreakdown(uncached: number, cacheRead: number): string {
-  const total = fmtTokens(uncached + cacheRead);
-  return cacheRead > 0
-    ? `${total} (U ${fmtTokens(uncached)} + R ${fmtTokens(cacheRead)})`
-    : total;
-}
-
-function formatDuration(ms: number): string {
-  const totalSeconds = Math.max(0, Math.floor(ms / 1000));
-  if (totalSeconds < 60) return `${totalSeconds}s`;
-  const s = totalSeconds % 60;
-  const totalMinutes = Math.floor(totalSeconds / 60);
-  if (totalMinutes < 60) return `${totalMinutes}m ${s}s`;
-  const m = totalMinutes % 60;
-  const h = Math.floor(totalMinutes / 60);
-  return `${h}h ${m}m ${s}s`;
-}
-
-function formatTurnDuration(ms: number): string {
-  return ms < 60_000 ? `${(ms / 1000).toFixed(1)}s` : formatDuration(ms);
-}
-
-class TurnTelemetryTracker {
-  private readonly now: () => number;
-  private turn: TurnTiming | undefined;
-  private agentStartMs: number | null = null;
-  private agentTurns: TurnTelemetry[] = [];
-
-  constructor(now: () => number = () => performance.now()) {
-    this.now = now;
-  }
-
-  handle(event: TelemetryEvent): TurnTelemetry | undefined {
-    switch (event.type) {
-      case "agent_start":
-        if (this.agentStartMs === null) {
-          this.agentStartMs = this.now();
-          this.agentTurns = [];
-        }
-        return;
-      case "agent_settled":
-        return this.endAgent();
-      case "turn_start":
-        this.startTurn();
-        return;
-      case "message_start":
-        this.startMessage(event.message);
-        return;
-      case "message_update":
-        this.updateMessage(event);
-        return;
-      case "message_end":
-        this.endMessage(event.message);
-        return;
-      case "tool_execution_start":
-        return;
-      case "turn_end":
-        return this.endTurnAndCollect();
-      default:
-        return;
-    }
-  }
-
-  private startTurn(): void {
-    this.turn = {
-      startMs: this.now(),
-      firstTokenMs: null,
-      currentMessage: null,
-      messages: [],
-      generationMs: 0,
-      stallMs: 0,
-      stallCount: 0,
-    };
-  }
-
-  private startMessage(message: AgentMessage): void {
-    if (!this.turn || !isAssistantMessage(message)) return;
-    const now = this.now();
-    this.turn.currentMessage = {
-      lastUpdateMs: now,
-      firstOutputMs: null,
-      inStall: false,
-    };
-  }
-
-  private updateMessage(event: MessageUpdateEvent): void {
-    const turn = this.turn;
-    const current = turn?.currentMessage;
-    const streamEvent = event.assistantMessageEvent;
-    if (
-      streamEvent.type !== "text_delta" &&
-      streamEvent.type !== "thinking_delta" &&
-      streamEvent.type !== "toolcall_delta"
-    ) return;
-    if (streamEvent.delta.length === 0) return;
-    if (!turn || !current || !isAssistantMessage(event.message)) return;
-
-    const now = this.now();
-    if (current.firstOutputMs === null) {
-      current.firstOutputMs = now;
-      turn.firstTokenMs ??= now;
-      current.lastUpdateMs = now;
-      return;
-    }
-
-    const gap = now - current.lastUpdateMs;
-    if (gap >= STALL_THRESHOLD_MS) {
-      if (!current.inStall) turn.stallCount++;
-      current.inStall = true;
-      turn.stallMs += gap;
-    } else {
-      current.inStall = false;
-    }
-    current.lastUpdateMs = now;
-  }
-
-  private endMessage(message: AgentMessage): void {
-    const turn = this.turn;
-    if (!turn || !isAssistantMessage(message)) return;
-
-    const current = turn.currentMessage;
-    if (current) {
-      const endMs = this.now();
-      turn.generationMs = endMs - turn.startMs;
-      if (current.firstOutputMs === null && finiteOrZero(message.usage?.output) > 0) {
-        turn.firstTokenMs ??= endMs;
-      }
-      turn.currentMessage = null;
-    }
-    turn.messages.push(message);
-  }
-
-  private endTurnAndCollect(): TurnTelemetry | undefined {
-    const telemetry = this.endTurn();
-    if (telemetry && this.agentStartMs !== null) this.agentTurns.push(telemetry);
-    return telemetry;
-  }
-
-  private endTurn(): TurnTelemetry | undefined {
-    const turn = this.turn;
-    this.turn = undefined;
-    if (!turn || turn.firstTokenMs === null || turn.messages.length === 0) return;
-
-    const endMs = this.now();
-    let inputTokens = 0;
-    let outputTokens = 0;
-    let cacheReadTokens = 0;
-    let totalTokens = 0;
-    let costUsd = 0;
-    for (const message of turn.messages) {
-      // match /session's "uncached" total: cacheWrite is fresh, near-full-price
-      // content; only cacheRead is discounted repeat content.
-      inputTokens += finiteOrZero(message.usage?.input) + finiteOrZero(message.usage?.cacheWrite);
-      outputTokens += finiteOrZero(message.usage?.output);
-      cacheReadTokens += finiteOrZero(message.usage?.cacheRead);
-      totalTokens += finiteOrZero(message.usage?.totalTokens);
-      costUsd += finiteOrZero(message.usage?.cost?.total);
-    }
-
-    const measurementMs = outputTokens > 0 && turn.generationMs > 0 ? turn.generationMs : null;
-    const tps = measurementMs === null
-      ? null
-      : round(outputTokens / (measurementMs / 1000), 1);
-    const validCost = Number.isFinite(costUsd) && costUsd > 0;
-    const validTokens = Number.isFinite(totalTokens) && totalTokens > 0;
-    return {
-      tps,
-      ttftMs: turn.firstTokenMs - turn.startMs,
-      totalMs: endMs - turn.startMs,
-      inputTokens,
-      outputTokens,
-      cacheReadTokens,
-      stallMs: turn.stallMs,
-      stallCount: turn.stallCount,
-      rateUsdPerMTokens: validCost && validTokens
-        ? round(costUsd / (totalTokens / 1_000_000), 2)
-        : null,
-      generationMs: turn.generationMs,
-      totalTokens,
-      costUsd: validCost ? costUsd : 0,
-      measurementMs,
-    };
-  }
-
-  private endAgent(): TurnTelemetry | undefined {
-    const startMs = this.agentStartMs;
-    const turns = this.agentTurns;
-    this.agentStartMs = null;
-    this.agentTurns = [];
-    if (startMs === null || turns.length === 0) return;
-    const firstTurn = turns[0];
-    if (firstTurn === undefined) return;
-
-    const outputTokens = turns.reduce((sum, turn) => sum + turn.outputTokens, 0);
-    const inputTokens = turns.reduce((sum, turn) => sum + turn.inputTokens, 0);
-    const cacheReadTokens = turns.reduce((sum, turn) => sum + turn.cacheReadTokens, 0);
-    const totalTokens = turns.reduce((sum, turn) => sum + turn.totalTokens, 0);
-    const costUsd = turns.reduce((sum, turn) => sum + turn.costUsd, 0);
-    const stallMs = turns.reduce((sum, turn) => sum + turn.stallMs, 0);
-    const stallCount = turns.reduce((sum, turn) => sum + turn.stallCount, 0);
-    const generationMs = turns.reduce((sum, turn) => sum + turn.generationMs, 0);
-    const measurementMs = outputTokens > 0 && generationMs > 0 ? generationMs : null;
-    const tps = measurementMs === null
-      ? null
-      : round(outputTokens / (measurementMs / 1000), 1);
-    const validRate = costUsd > 0 && totalTokens > 0;
-    return {
-      tps,
-      ttftMs: firstTurn.ttftMs,
-      totalMs: this.now() - startMs,
-      inputTokens,
-      outputTokens,
-      cacheReadTokens,
-      stallMs,
-      stallCount,
-      rateUsdPerMTokens: validRate ? round(costUsd / (totalTokens / 1_000_000), 2) : null,
-      generationMs,
-      totalTokens,
-      costUsd,
-      measurementMs,
-    };
-  }
-}
-
-function formatTurnTelemetry(telemetry: TurnTelemetry, theme: Theme): string {
-  const parts: string[] = [];
-  const tpsValue = telemetry.tps === null ? "—" : `${telemetry.tps.toFixed(1)} tok/s`;
-  parts.push(theme.fg(telemetry.tps === null ? "muted" : "accent", `${GLYPHS.speed} TPS ${tpsValue}`));
-  parts.push(theme.fg("text", `${GLYPHS.latency} TTFT ${formatTurnDuration(telemetry.ttftMs)}`));
-  parts.push(theme.fg("success", `${GLYPHS.done} ${formatTurnDuration(telemetry.totalMs)}`));
-  parts.push(theme.fg("accent", `${GLYPHS.input} ${formatInputBreakdown(telemetry.inputTokens, telemetry.cacheReadTokens)}`));
-  parts.push(theme.fg("success", `${GLYPHS.output} ${fmtTokens(telemetry.outputTokens)}`));
-  if (telemetry.stallMs > 0) {
-    parts.push(theme.fg("warning", `${GLYPHS.stall} stall ${telemetry.stallCount}x / ${formatTurnDuration(telemetry.stallMs)}`));
-  }
-  if (telemetry.rateUsdPerMTokens !== null) {
-    parts.push(theme.fg("warning", `${GLYPHS.cost} $${telemetry.rateUsdPerMTokens.toFixed(2)}/M`));
-  }
-  return parts.join(` ${theme.fg("dim", "|")} `);
-}
-
 // ---------------------------------------------------------------- copy buttons
 // Ported from pi-open-tui (editor support dropped — this shell has no editor
 // extension): rounded frames with a [Copy] label around assistant code blocks,
@@ -1544,6 +1247,8 @@ interface RawMouseEvent {
 }
 
 interface AltScreenInternals {
+  overlayStack?: ReadonlyArray<{ component: Component & { [SHELL_MODAL]?: boolean }; hidden?: boolean }>;
+  compositeOverlays(lines: string[], width: number, height: number): string[];
   children: TUI["children"];
   handleMouseEvent(event: RawMouseEvent): void;
   createMouseEvent(type: TuiMouseEvent["type"], button: number, x: number, y: number): TuiMouseEvent;
@@ -1826,8 +1531,15 @@ function installCopyButtons(options: {
   const originalUserRender = userProto.render;
   const originalUserMouse = userProto.handleMouse;
   const originalAltScreenMouse = altScreenProto.handleMouseEvent;
+  const originalCompositeOverlays = altScreenProto.compositeOverlays;
 
   const restores = [
+    patch(altScreenProto, "compositeOverlays", function (this: AltScreenInternals, lines, width, height) {
+      const dimmed = active() && this.children === options.getTui()?.children
+        && this.overlayStack?.some((entry) => !entry.hidden && entry.component[SHELL_MODAL]);
+      return originalCompositeOverlays.call(this,
+        dimmed ? modalBackdrop(lines, width, height, options.getTheme()) : lines, width, height);
+    }),
     patch(altScreenProto, "handleMouseEvent", function (this: AltScreenInternals, raw) {
       // Pi's stable TUI Proxy binds methods to the real renderer and forwards fields.
       // The child list identifies that renderer, even when mode switches reuse a terminal.
@@ -2038,12 +1750,10 @@ function installCopyButtons(options: {
         const toolTheme = options.getTheme();
         const bg = this.result === undefined ? "toolPendingBg"
           : this.result.isError ? "toolErrorBg" : "toolSuccessBg";
-        // Same ansi the card's own Box fill uses (statusBg → theme.bg).
-        const bgAnsi = toolTheme.bg(bg, "");
-        // Only fill the blanks when the card's rows actually carry that bg
-        // (the image case); untinted cards keep their blanks transparent.
-        const tinted = bgAnsi !== "" && lines.some((line) => line !== "" && line.includes(bgAnsi));
-        return lines.map((line) => line === "" && tinted ? fillRow(line, bgAnsi, width) : line);
+        const bgAnsi = backgroundAnsi(toolTheme.colors[bg], toolTheme.getColorMode());
+        const hasImage = lines.some((line) => line.includes("\x1b_G") || line.includes("\x1b]1337;File="));
+        if (!hasImage || !bgAnsi || !lines.some((line) => line.includes(bgAnsi))) return lines;
+        return lines.map((line, index) => index > 0 && line === "" ? fillRow(line, bgAnsi, width) : line);
       });
     })(),
     // Kitty upscales an image to fill the requested cell width; a small
@@ -2056,8 +1766,9 @@ function installCopyButtons(options: {
       const originalImageRender = imageProto.render;
       return patch(imageProto, "render", function (this: ImageRenderInternals, width: number): string[] {
         const dims = this.dimensions;
-        if (dims !== undefined && dims.widthPx > 0) {
-          const natural = Math.ceil(dims.widthPx / getCellDimensions().widthPx);
+        const cellWidth = getCellDimensions().widthPx;
+        if (active() && dims !== undefined && dims.widthPx > 0 && cellWidth > 0) {
+          const natural = Math.ceil(dims.widthPx / cellWidth);
           if (natural < width - 2) {
             const options = this.options;
             if (options.maxWidthCells === undefined || options.maxWidthCells > natural) {
@@ -2627,43 +2338,34 @@ export default function pengusShell(pi: ExtensionAPI): void {
   let fleet: FleetRowView[] = [];
   let fleetMore: number | undefined;
   let fleetTotal = 0;
+  let fleetExpiry: ReturnType<typeof setTimeout> | undefined;
   const mcpFirstSeen = new Map<string, number>();
   let todoState: TodoStateEvent | undefined;
   let lensState: LensState | undefined;
   let editorBase: EditorFactory | undefined;
   let editorBaseCaptured = false;
 
-  const telemetry = new TurnTelemetryTracker();
 
   registerCompactToolViews(pi);
   pi.registerMarkdownTransformer(markCopyScope);
 
   const nudge = (): void => {
-    // force: one full redraw per change frame. pi-tui seeds screen rows with
-    // "" and the row diff skips rows equal to previousScreen, so a row that
-    // once screened "" (paintBox skips undefined lines) could freeze blank at
-    // idle; resetRenderState clears previousScreen so every change repaints.
-    // Without the force flag the header spinner freezes on its first frame.
-    liveTui?.requestRender(true);
+    liveTui?.requestRender();
   };
 
-  // Same machinery as the tool-row pulses: an unref'd interval that only exists
-  // while something is moving, flipping a phase the strip reads at render time.
-  const startPulse = (): void => {
-    running = true;
-    if (pulseTimer !== undefined) return;
-    pulseTimer = setInterval(() => {
-      pulsePhase = (pulsePhase + 1) % SPINNER_FRAMES.length;
-      nudge();
-    }, PULSE_MS);
-    pulseTimer.unref();
-  };
-
-  const stopPulse = (): void => {
-    running = false;
-    if (pulseTimer !== undefined) clearInterval(pulseTimer);
-    pulseTimer = undefined;
-    pulsePhase = 0;
+  const syncPulse = (): void => {
+    if (liveTui !== undefined && (running || fleet.some((run) => run.status === "running"))) {
+      if (pulseTimer !== undefined) return;
+      pulseTimer = setInterval(() => {
+        pulsePhase = (pulsePhase + 1) % SPINNER_FRAMES.length;
+        nudge();
+      }, PULSE_MS);
+      pulseTimer.unref();
+    } else {
+      if (pulseTimer !== undefined) clearInterval(pulseTimer);
+      pulseTimer = undefined;
+      pulsePhase = 0;
+    }
   };
 
   // git subprocesses coalesce: a refresh younger than 2s reuses the last one
@@ -2720,38 +2422,33 @@ export default function pengusShell(pi: ExtensionAPI): void {
   const refreshSnapshot = (): void => {
     if (lastCtx === undefined) return;
     const next = buildSnapshot(lastCtx, footerData, gitRefreshed(lastCtx.cwd),
-      { mcp: collectMcpRows(lastCtx), subagents: fleet.filter(fleetFresh), fleetMore, configRevision, todoState, lens: lensState });
+      { mcp: collectMcpRows(lastCtx), subagents: fleet, fleetMore, configRevision, todoState, lens: lensState });
     if (snapshotEquals(snapshot, next)) return;
     snapshot = next;
     nudge();
+  };
+
+  const expireFleetRows = (): void => {
+    if (fleetExpiry !== undefined) clearTimeout(fleetExpiry);
+    fleetExpiry = undefined;
+    const now = Date.now();
+    fleet = fleet.filter((run) => fleetActive(run)
+      || (run.completedAt !== undefined && run.completedAt + FLEET_FADE_MS > now));
+    const deadlines = fleet.flatMap((run) =>
+      run.completedAt === undefined || fleetActive(run) ? [] : [run.completedAt + FLEET_FADE_MS]);
+    if (deadlines.length > 0) {
+      fleetExpiry = setTimeout(() => {
+        expireFleetRows();
+        refreshSnapshot();
+      }, Math.min(...deadlines) - now);
+      fleetExpiry.unref();
+    }
   };
 
   const paintBackground = (tui: TUI): void => {
     if (bgPaintedFor === tui) return;
     bgPaintedFor = tui;
     tui.terminal.write(escapeSequence(`]11;${BG}\x1b\\`));
-  };
-
-  // Kitty-encodes tool-result images at a fixed widthCells (default 60); inside
-  // a narrower transcript column or card the overlay spills past the card edge
-  // and breaks the rows around it. Follow the real available width instead.
-  let lastImageWidth = 0;
-  const syncImageWidth = (tui: TUI): void => {
-    const columns = tui.terminal.columns;
-    const panelVisible = columns >= shellConfig.minWidthForPanel;
-    const transcript = columns - (panelVisible ? shellConfig.panelWidth + PANEL_GAP : 0);
-    const target = Math.max(8, transcript - 4); // card padding + safety margin
-    if (target === lastImageWidth) return;
-    lastImageWidth = target;
-    const walk = (node: { children?: unknown[] }): void => {
-      for (const child of node.children ?? []) {
-        const candidate = child as { children?: unknown[]; setImageWidthCells?: (width: number) => void };
-        if (typeof candidate.setImageWidthCells === "function") candidate.setImageWidthCells(target);
-        if (Array.isArray(candidate.children)) walk(candidate);
-      }
-    };
-    const transcriptView = innerRoot instanceof VStack ? innerRoot.children[0] : undefined;
-    if (transcriptView instanceof ScrollView) walk(transcriptView);
   };
 
   const ensureWrapped = (tui: TUI, theme: Theme): void => {
@@ -2795,9 +2492,9 @@ export default function pengusShell(pi: ExtensionAPI): void {
     const factory = (tui: TUI, theme: Theme): Component => {
       liveTui = tui;
       liveTheme = theme;
+      syncPulse();
       paintBackground(tui);
       ensureWrapped(tui, theme);
-      syncImageWidth(tui);
       return buildHeader(theme, () => snapshot, () => ({ running, pulsePhase }));
     };
     ctx.ui.setHeader(factory);
@@ -2824,6 +2521,12 @@ export default function pengusShell(pi: ExtensionAPI): void {
         : new ShellEditor(tui, editorTheme, keybindings),
       () => liveTheme ?? ctx.ui.theme,
       () => shellConfig.bubbleTintRatio,
+      () => {
+        if (!isViewportTui(tui) || tui.isFollowingOutput !== true || tui.hasOverlay()) return false;
+        const request = { handled: false };
+        pi.events.emit(OPEN_FLEET_CHANNEL, request);
+        return request.handled;
+      },
     ));
     timer ??= setInterval(() => {
       // Keep panel data fresh (git subprocesses coalesce) and re-assert the
@@ -2834,7 +2537,6 @@ export default function pengusShell(pi: ExtensionAPI): void {
       if (liveTui.getMountedRoots()[0] !== myRoot) {
         lastCtx?.ui.setHeader(factory);
       }
-      syncImageWidth(liveTui);
     }, REASSERT_MS);
     timer.unref();
   });
@@ -2857,10 +2559,13 @@ export default function pengusShell(pi: ExtensionAPI): void {
       liveTui?.terminal.write(escapeSequence("]111\x1b\\")); // reset bg (OSC 111)
       bgPaintedFor = undefined;
     }
-    stopPulse();
+    running = false;
     activeTools.clear();
     fleet = [];
+    fleetMore = undefined;
     fleetTotal = 0;
+    expireFleetRows();
+    syncPulse();
     mcpFirstSeen.clear();
     lensState = undefined;
     todoState = undefined;
@@ -2915,14 +2620,6 @@ export default function pengusShell(pi: ExtensionAPI): void {
   // pi-lens publishes analysis results on the shared bus; its widget is off,
   // so this row is the panel's view of code health. A malformed payload keeps
   // the last good state (the reducer returns undefined).
-  // Dim the terminal background while the questionnaire modal is open, so the
-  // modal reads as a layer above the transcript instead of another panel.
-  pi.events.on("rpiv:ask-user:blocked", (payload) => {
-    if (liveTui === undefined) return;
-    const active = (payload as { active?: boolean } | undefined)?.active === true;
-    liveTui.terminal.write(escapeSequence(`]11;${active ? BG_DIM : BG}\x1b\\`));
-  });
-
   pi.events.on(LENS_ANALYSIS_CHANNEL, (payload) => {
     const reduced = reduceLensPayload(payload);
     if (reduced !== undefined) lensState = reduced;
@@ -2945,42 +2642,30 @@ export default function pengusShell(pi: ExtensionAPI): void {
         ...(Number.isFinite(completedAt) ? { completedAt } : {}),
       });
     }
-    fleet = rows;
-    fleetMore = typeof update.totalActive === "number" && Number.isSafeInteger(update.totalActive)
-      ? Math.max(0, update.totalActive - rows.length) || undefined
-      : undefined;
-    fleetTotal = rows.length + (fleetMore ?? 0);
+    const activeCount = rows.filter(fleetActive).length;
+    fleetTotal = typeof update.totalActive === "number" && Number.isSafeInteger(update.totalActive)
+      ? Math.max(activeCount, update.totalActive) : activeCount;
+    fleetMore = fleetTotal - activeCount || undefined;
+
+    // Keep a just-finished row briefly even if the next snapshot omits it.
+    const currentIds = new Set(rows.map((run) => run.id));
+    fleet = [...rows, ...fleet.filter((run) => !fleetActive(run) && !currentIds.has(run.id))];
+    expireFleetRows();
+    syncPulse();
     refreshSnapshot();
     nudge();
-    // The panel spinner animates off the pulse phase; keep it spinning while
-    // children work even if the main agent itself is idle.
-    const anyActive = rows.some((run) =>
-      run.status === "starting" || run.status === "running" || run.status === "stopping");
-    if (anyActive) startPulse();
-    else if (!running) stopPulse();
   });
 
-  pi.on("agent_start", (event) => {
-    telemetry.handle(event);
-    startPulse();
+  pi.on("agent_start", () => {
+    running = true;
+    syncPulse();
     nudge();
   });
-  pi.on("turn_start", (event) => {
-    telemetry.handle(event);
-  });
-  pi.on("message_start", (event) => {
-    telemetry.handle(event);
-  });
-  pi.on("message_update", (event) => {
-    telemetry.handle(event);
-  });
-  pi.on("message_end", (event, ctx) => {
-    telemetry.handle(event);
+  pi.on("message_end", (_event, ctx) => {
     lastCtx = ctx;
     refreshSnapshot();
   });
   pi.on("tool_execution_start", (event) => {
-    telemetry.handle(event);
     activeTools.add(event.toolCallId);
     nudge();
   });
@@ -2990,24 +2675,18 @@ export default function pengusShell(pi: ExtensionAPI): void {
     activeTools.delete(event.toolCallId);
     nudge();
   });
-  pi.on("turn_end", (event) => {
-    telemetry.handle(event);
-  });
   pi.on("agent_end", (_event, ctx) => {
     lastCtx = ctx;
     refreshSnapshot();
-    stopPulse();
+    running = false;
+    syncPulse();
     nudge();
   });
-  pi.on("agent_settled", (event, ctx) => {
+  pi.on("agent_settled", (_event, ctx) => {
     lastCtx = ctx;
-    const turnTelemetry = telemetry.handle(event);
-    if (turnTelemetry !== undefined && ctx.mode === "tui") {
-      const message = formatTurnTelemetry(turnTelemetry, ctx.ui.theme);
-      if (message) ctx.ui.notify(message, "info");
-    }
     refreshSnapshot();
-    stopPulse();
+    running = false;
+    syncPulse();
     nudge();
   });
   pi.on("model_select", (_event, ctx) => {

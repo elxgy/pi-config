@@ -56,6 +56,7 @@ cp "$TMP/repo/agent/extensions/pengus-shell.ts" "$AGENT_DIR/extensions/pengus-sh
 cp "$TMP/repo/agent/extensions/pengus-questions.ts" "$AGENT_DIR/extensions/pengus-questions.ts"
 cp "$TMP/repo/agent/extensions/pengus-todo.ts" "$AGENT_DIR/extensions/pengus-todo.ts"
 cp -R "$TMP/repo/agent/extensions/pengus-todo" "$AGENT_DIR/extensions/"
+cp -R "$TMP/repo/agent/extensions/pengus-ui" "$AGENT_DIR/extensions/"
 cp "$TMP/repo/agent/extensions/pengus-subagents.ts" "$AGENT_DIR/extensions/pengus-subagents.ts"
 cp -R "$TMP/repo/agent/extensions/pi-basalt-phases" "$AGENT_DIR/extensions/"
 # pi loads every *.ts AND *.js in extensions/ — a stale compiled copy next to
@@ -142,35 +143,22 @@ if [ -n "$RELEASE_NODE_MODULES" ] && [ -d "$RELEASE_NODE_MODULES/@earendil-works
   done
 fi
 
-# 5d. pi-tui: gate compositeTuiLine's image passthrough on rect intersection so
-# a side panel beside a transcript image still paints its row. Releases are
-# immutable, so the hunk is re-applied on every install.
-if [ -n "$RELEASE_NODE_MODULES" ] && [ -f "$RELEASE_NODE_MODULES/@earendil-works/pi-tui/dist/tui.js" ]; then
-  node - "$RELEASE_NODE_MODULES/@earendil-works/pi-tui/dist/tui.js" <<'NODE'
-const fs = require("node:fs");
-const file = process.argv[2];
-const src = fs.readFileSync(file, "utf8");
-const old = `export function compositeTuiLine(baseLine, overlayLine, startCol, overlayWidth, totalWidth) {
-    if (isImageLine(baseLine))
-        return baseLine;`;
-const patched = `export function compositeTuiLine(baseLine, overlayLine, startCol, overlayWidth, totalWidth) {
-    if (isImageLine(baseLine)) {
-        // Passthrough exists so overlays do not erase images; gate it on the
-        // overlay actually intersecting the image rect, so a sibling column
-        // (e.g. a side panel beside a transcript image) still paints its row.
-        const extent = getImageLineExtent(baseLine);
-        if (extent === undefined || (startCol < extent.endCol && extent.startCol < startCol + overlayWidth))
-            return baseLine;
-    }`;
-if (!src.includes(patched)) {
-  if (!src.includes(old)) {
-    console.error("pi-tui tui.js: expected compositeTuiLine hunk not found");
-    process.exit(1);
-  }
-  fs.writeFileSync(file, src.replace(old, patched));
-  console.log("pi-tui: compositeTuiLine image-passthrough gate applied");
-}
-NODE
+# 5d. Patch the standalone TUI and the copy embedded in the Pi CLI.
+PI_TUI_NODE_MODULES="$RELEASE_NODE_MODULES"
+if [ -f "$AGENT_DIR/install/current-version" ]; then
+  CURRENT_RELEASE="$(cat "$AGENT_DIR/install/current-version")"
+  PI_TUI_NODE_MODULES="$AGENT_DIR/install/releases/$CURRENT_RELEASE/node_modules"
+elif [ -z "$PI_TUI_NODE_MODULES" ]; then
+  PI_TUI_NODE_MODULES="$(npm root -g)"
+fi
+if [ -f "$PI_TUI_NODE_MODULES/@earendil-works/pi-tui/dist/tui.js" ]; then
+  node "$TMP/repo/scripts/patch-pi-tui.cjs" "$PI_TUI_NODE_MODULES"
+fi
+
+# 5e. Setup check: default model online, subagent extension entries present.
+# Advisory — reported, never fails the install.
+if [ -f "$TMP/repo/scripts/check-pi.mjs" ]; then
+  node "$TMP/repo/scripts/check-pi.mjs" || log "check-pi reported issues (advisory)"
 fi
 
 log "Done."

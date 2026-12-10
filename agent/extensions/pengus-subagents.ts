@@ -1,7 +1,9 @@
-import type { ExtensionAPI, Theme } from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI, ExtensionCommandContext, Theme } from "@earendil-works/pi-coding-agent";
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
 import {
   backgroundAnsi,
+  matchesKey,
+  mixColors,
   styleTextWithAnsi,
   truncateToWidth,
   visibleWidth,
@@ -11,6 +13,7 @@ import {
   type TUI,
 } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
+import { modalHeight, MODAL_OPTIONS, SHELL_MODAL } from "./pengus-ui/modal.ts";
 import { spawn, type ChildProcess } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
@@ -18,24 +21,31 @@ import { join, resolve } from "node:path";
 import { StringDecoder } from "node:string_decoder";
 
 export const FLEET_EVENT = "pengus-subagents:fleet/v1";
+const OPEN_FLEET_EVENT = "pengus-subagents:open/v1";
+// Qwen on Basalt has four request slots. Leave one slot available for the parent session.
 export const MAX_ACTIVE_RUNS = 3;
 export const MAX_FLEET_ROWS = 8;
 export const MAX_TIMEOUT_MS = 15 * 60 * 1000;
 export const MAX_TASK_LENGTH = 12_000;
 
 type RunStatus = "starting" | "running" | "stopping";
+type TerminalRunStatus = "completed" | "failed" | "cancelled";
+type FleetStatus = RunStatus | TerminalRunStatus;
 type FleetRun = {
   id: string;
   agent: string;
   label: string;
   task: string;
-  status: RunStatus;
+  status: FleetStatus;
   startedAt: string;
   child?: ChildProcess;
+  canWrite: boolean;
   output: string;
+  streamingOutput?: string;
   error?: string;
   completedAt?: string;
   exitCode?: number | null;
+  killTimer?: ReturnType<typeof setTimeout>;
 };
 type Profile = {
   name: string;
@@ -57,6 +67,7 @@ export type FleetSnapshot = {
 const BUILTIN_PROFILES: Record<string, Profile> = {
   scout: {
     name: "scout",
+    thinking: "low",
     prompt: "Inspect the repository and report the relevant files, behavior, data flow, and risks. Do not edit files.",
     tools: "read,grep,find,ls",
   },
@@ -77,6 +88,7 @@ const BUILTIN_PROFILES: Record<string, Profile> = {
   },
   worker: {
     name: "worker",
+    thinking: "medium",
     prompt: "Implement the assigned task in the current repository. Keep changes focused, inspect existing patterns, and report what changed and which checks ran.",
     tools: "read,write,edit,bash,grep,find,ls",
   },
@@ -94,6 +106,17 @@ const BUILTIN_PROFILES: Record<string, Profile> = {
 
 function cleanText(value: string, maxLength: number): string {
   return value.replace(/[\u0000-\u001f\u007f-\u009f]/g, " ").replace(/\s+/g, " ").trim().slice(0, maxLength);
+}
+
+function stripTerminalControls(value: string): string {
+  return value
+    .replace(/\x1b\][^\x07]*(?:\x07|\x1b\\)/g, "")
+    .replace(/\x1b(?:P|X|\^|_)[\s\S]*?\x1b\\/g, "")
+    .replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, "")
+    .replace(/\x1b[@-_]/g, "")
+    .replace(/\r\n?/g, "\n")
+    .replace(/\t/g, "    ")
+    .replace(/[\u0000-\u0008\u000b-\u001f\u007f-\u009f]/g, "");
 }
 
 function profileFromFile(name: string, cwd: string): Profile | undefined {
@@ -138,46 +161,84 @@ const ACTIVE_STATUSES = new Set(["starting", "running", "stopping"]);
 function fleetSnapshot(runs: Iterable<FleetRun>): FleetSnapshot {
   const all = [...runs];
   const active = all.filter((run) => ACTIVE_STATUSES.has(run.status));
-  // Settled runs ride along with their completion time so the shell can fade
-  // them out of the panel 15-30s after they finish instead of blinking off.
   const settled = all.filter((run) => !ACTIVE_STATUSES.has(run.status) && run.completedAt !== undefined);
-  const toRow = (run: FleetRun) => ({
+  const toRow = (run: FleetRun): FleetRow => ({
     id: run.id,
     agent: run.agent,
     label: cleanText(run.label, 80),
     task: cleanText(run.task, 160),
-    status: ACTIVE_STATUSES.has(run.status) ? run.status : run.error ? "failed" : "completed",
+    status: run.status,
     startedAt: run.startedAt,
     ...(run.completedAt !== undefined ? { completedAt: run.completedAt } : {}),
   });
-  const rows = [...active, ...settled].slice(-MAX_FLEET_ROWS).map(toRow);
-  return { version: 1, runs: rows, totalActive: active.length, omitted: Math.max(0, active.length - active.slice(-MAX_FLEET_ROWS).length) };
+  const visibleActive = active.slice(-MAX_FLEET_ROWS);
+  const settledRoom = MAX_FLEET_ROWS - visibleActive.length;
+  const visibleSettled = settledRoom > 0 ? settled.slice(-settledRoom) : [];
+  return {
+    version: 1,
+    runs: [...visibleActive, ...visibleSettled].map(toRow),
+    totalActive: active.length,
+    omitted: Math.max(0, active.length - visibleActive.length),
+  };
 }
 
 export function buildFleetSnapshot(runs: Iterable<FleetRun>): FleetSnapshot {
   return fleetSnapshot(runs);
 }
 
-type FleetViewRun = {
-  id: string;
-  agent: string;
-  label: string;
-  status: string;
-  output?: string;
-};
-
-/** The fleet modal: the same centered-overlay principle as the question view
- *  — a bordered box listing runs, the selected run's output beneath it. */
 class FleetView implements Component {
+  readonly [SHELL_MODAL] = true;
   private selected = 0;
+  private phase = 0;
+  private animation?: ReturnType<typeof setInterval>;
+  private runs: FleetRun[];
+  private outputOffset?: number;
+  private outputStart = 0;
+  private outputOverflow = 0;
+  private outputPage = 1;
 
   constructor(
     private readonly tui: TUI,
     private readonly theme: Theme,
     private readonly keybindings: KeybindingsManager,
-    private readonly runs: FleetViewRun[],
+    runs: FleetRun[],
     private readonly done: (result: undefined) => void,
-  ) {}
+  ) {
+    this.runs = runs;
+    this.updateAnimation();
+  }
+
+  setRuns(runs: FleetRun[]): void {
+    const current = this.runs[this.selected];
+    this.runs = runs;
+    const index = current ? runs.indexOf(current) : -1;
+    if (index >= 0) {
+      this.selected = index;
+    } else {
+      this.selected = Math.min(this.selected, Math.max(0, runs.length - 1));
+      this.outputOffset = undefined;
+    }
+    this.updateAnimation();
+    this.tui.requestRender();
+  }
+
+  dispose(): void {
+    if (this.animation) clearInterval(this.animation);
+    this.animation = undefined;
+  }
+
+  private updateAnimation(): void {
+    const hasActive = this.runs.some((run) => ACTIVE_STATUSES.has(run.status));
+    if (hasActive && !this.animation) {
+      this.animation = setInterval(() => {
+        this.phase = (this.phase + 1) % 10;
+        this.tui.requestRender();
+      }, 80);
+      this.animation.unref?.();
+    } else if (!hasActive) {
+      this.dispose();
+    }
+  }
 
   private paint(text: string, width: number, selected: boolean): string {
     const value = selected
@@ -186,54 +247,99 @@ class FleetView implements Component {
     const inner = Math.max(0, width - 4);
     const clipped = truncateToWidth(value, inner, "…");
     const padding = " ".repeat(Math.max(0, inner - visibleWidth(clipped)));
-    const bg = backgroundAnsi(this.theme.colors.userMessageBg, this.theme.getColorMode());
-    return this.theme.fg("borderAccent", "│") + " "
-      + styleTextWithAnsi(clipped + padding, undefined, bg, {})
-      + " " + this.theme.fg("borderAccent", "│");
+    const { userMessageBg, accent } = this.theme.colors;
+    const fill = selected ? mixColors(userMessageBg, accent, 0.14) : userMessageBg;
+    const bg = backgroundAnsi(fill, this.theme.getColorMode());
+    return this.theme.fg("borderAccent", "│")
+      + styleTextWithAnsi(` ${clipped}${padding} `, undefined, bg, {})
+      + this.theme.fg("borderAccent", "│");
   }
 
-  private outputLines(width: number): string[] {
-    const run = this.runs[this.selected];
-    const text = run?.output?.trim();
-    if (!text) return [this.theme.fg("muted", "(no output yet)")];
-    const rows: string[] = [];
-    for (const line of text.split("\n")) {
-      rows.push(...wrapTextWithAnsi(this.theme.fg("muted", line), Math.max(4, width - 6)));
+  private outputLines(run: FleetRun, width: number): string[] {
+    const detail = run.error ?? (run.streamingOutput || run.output);
+    const text = stripTerminalControls(detail).trim();
+    if (!text) {
+      return [this.theme.fg("dim", ACTIVE_STATUSES.has(run.status) ? "Waiting for output…" : "No output.")];
     }
-    return rows;
+    const color = run.error ? "warning" : "text";
+    return text.split("\n").flatMap((line) =>
+      wrapTextWithAnsi(this.theme.fg(color, line), Math.max(1, width - 6)),
+    );
   }
 
   render(width: number): readonly string[] {
     const theme = this.theme;
+    if (width < 4) return [truncateToWidth("Subagents", width)];
     const edge = (text: string) => theme.fg("borderAccent", text);
     const title = ` Subagents (${this.runs.length}) `;
+    const titleText = truncateToWidth(title, Math.max(0, width - 2));
     const out: string[] = [
-      edge("╭") + theme.fg("text", theme.bold(title))
-        + edge("─".repeat(Math.max(0, width - 2 - title.length))) + edge("╮"),
+      edge("┌") + theme.fg("text", theme.bold(titleText))
+        + edge("─".repeat(Math.max(0, width - 2 - visibleWidth(titleText)))) + edge("┐"),
     ];
-    this.runs.forEach((run, index) => {
-      const active = run.status === "starting" || run.status === "running" || run.status === "stopping";
-      const glyph = active ? theme.fg("accent", "●")
-        : run.status === "failed" ? theme.fg("warning", "!") : theme.fg("success", "✓");
-      const label = run.label ? ` · ${cleanText(run.label, 48)}` : "";
+    const heightLimit = modalHeight(this.tui.terminal.rows);
+    const maxRunRows = Math.max(0, Math.min(6, heightLimit - 3));
+    const visibleCount = Math.min(this.runs.length, maxRunRows);
+    const start = visibleCount > 0
+      ? Math.max(0, Math.min(this.selected - Math.floor(visibleCount / 2), this.runs.length - visibleCount))
+      : 0;
+    const visibleRuns = this.runs.slice(start, start + visibleCount);
+    if (this.runs.length === 0 && heightLimit >= 3) {
+      out.push(this.paint("No subagent runs retained.", width, false));
+    }
+    visibleRuns.forEach((run, visibleIndex) => {
+      const index = start + visibleIndex;
+      const glyph = run.status === "starting" || run.status === "running"
+        ? theme.fg("accent", ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"][this.phase])
+        : run.status === "stopping" ? theme.fg("warning", "■")
+        : run.status === "failed" ? theme.fg("error", "!")
+        : run.status === "cancelled" ? theme.fg("warning", "×")
+        : theme.fg("success", "✓");
+      const task = cleanText(run.task, MAX_TASK_LENGTH);
       out.push(this.paint(
-        `${index === this.selected ? "→" : " "} ${glyph} ${run.agent} · ${run.status}${label}`,
+        `${index === this.selected ? "▏" : " "} ${glyph} ${run.agent} · ${run.status}   ${theme.fg("dim", task)}`,
         width,
         index === this.selected,
       ));
     });
-    out.push(this.paint("", width, false));
-    const limit = Math.max(3, this.tui.terminal.rows - this.runs.length - 6);
-    out.push(...this.outputLines(width).slice(0, limit).map((line) => this.paint(`  ${line}`, width, false)));
-    out.push(edge("╰") + edge("─".repeat(Math.max(0, width - 2))) + edge("╯"));
-    return out;
+    const run = this.runs[this.selected];
+    const outputRoom = heightLimit - out.length - 4;
+    this.outputOverflow = 0;
+    if (run && outputRoom > 0) {
+      const output = this.outputLines(run, width);
+      this.outputPage = outputRoom;
+      this.outputOverflow = Math.max(0, output.length - outputRoom);
+      const defaultStart = run.streamingOutput && !run.error ? this.outputOverflow : 0;
+      this.outputStart = Math.min(this.outputOffset ?? defaultStart, this.outputOverflow);
+      out.push(this.paint("", width, false));
+      out.push(...output.slice(this.outputStart, this.outputStart + outputRoom)
+        .map((line) => this.paint(`  ${line}`, width, false)));
+    }
+    if (out.length + 2 < heightLimit && run) out.push(this.paint("", width, false));
+    if (out.length + 1 < heightLimit) {
+      const select = this.runs.length > 1 ? "↑↓ select  ·  " : "";
+      const page = this.outputOverflow > 0 ? "pgup/pgdn scroll  ·  " : "";
+      out.push(this.paint(theme.fg("dim", `${select}${page}esc close`), width, false));
+    }
+    out.push(edge("└") + edge("─".repeat(Math.max(0, width - 2))) + edge("┘"));
+    return out.slice(0, heightLimit);
   }
 
   handleInput(data: string): void {
     if (this.keybindings.matches(data, "tui.select.up") || data === "k") {
+      if (this.runs.length === 0) return;
       this.selected = Math.max(0, this.selected - 1);
+      this.outputOffset = undefined;
     } else if (this.keybindings.matches(data, "tui.select.down") || data === "j") {
+      if (this.runs.length === 0) return;
       this.selected = Math.min(this.runs.length - 1, this.selected + 1);
+      this.outputOffset = undefined;
+    } else if (matchesKey(data, "pageUp") || matchesKey(data, "pageDown")) {
+      const delta = matchesKey(data, "pageUp") ? -this.outputPage : this.outputPage;
+      this.outputOffset = Math.max(0, Math.min(this.outputOverflow, this.outputStart + delta));
+      if (delta > 0 && this.outputOffset === this.outputOverflow && this.runs[this.selected]?.streamingOutput) {
+        this.outputOffset = undefined;
+      }
     } else if (this.keybindings.matches(data, "tui.select.cancel") || data === "q") {
       this.done(undefined);
       return;
@@ -275,7 +381,46 @@ function validateTimeout(timeoutMs: number | undefined): number {
   return timeoutMs;
 }
 
-function buildChildArgs(profile: Profile, model: { provider?: string; id?: string } | undefined, thinkingLevel: string, timeoutMs: number, task: string): string[] {
+const CHILD_TOOL_EXTENSIONS = [
+  {
+    packageName: "pi-web-access",
+    entry: "dist",
+    tools: ["web_search", "fetch_content", "get_search_content"],
+  },
+  {
+    packageName: "pi-lens",
+    entry: "dist/index.js",
+    tools: ["symbol_search", "read_symbol", "read_enclosing", "lens_diagnostics", "source_check",
+      "effective_config", "project_report", "module_report"],
+  },
+] as const;
+
+function matchesTool(patterns: string[], name: string): boolean {
+  return patterns.some((pattern) => {
+    const escaped = pattern.replace(/\./g, "\\.").replace(/\*/g, ".*");
+    return new RegExp(`^${escaped}$`).test(name);
+  });
+}
+
+function childExtensions(tools: string[], agentDir: string): string[] {
+  return CHILD_TOOL_EXTENSIONS
+    .filter(({ tools: names }) => names.some((name) => matchesTool(tools, name)))
+    .map(({ packageName, entry }) => {
+      const file = join(agentDir, "npm", "node_modules", packageName, entry);
+      if (!existsSync(file)) {
+        throw new Error(`Agent profile requires ${packageName}. Install it with pi install npm:${packageName}.`);
+      }
+      return file;
+    });
+}
+
+function buildChildArgs(
+  profile: Profile,
+  model: { provider?: string; id?: string } | undefined,
+  thinkingLevel: string,
+  extensions: string[],
+  task: string,
+): string[] {
   const args = [
     "--mode", "json",
     "--no-session",
@@ -286,6 +431,7 @@ function buildChildArgs(profile: Profile, model: { provider?: string; id?: strin
     "--tools", profile.tools,
     profile.replacePrompt ? "--system-prompt" : "--append-system-prompt", profile.prompt,
   ];
+  for (const extension of extensions) args.push("--extension", extension);
   const modelId = profile.model ?? model?.id;
   if (modelId) {
     if (model?.provider && !profile.model?.includes("/")) args.push("--provider", model.provider);
@@ -354,7 +500,7 @@ function publish(
   pi.events.emit(FLEET_EVENT, fleetSnapshot(source));
 }
 
-function emitLifecycle(pi: ExtensionAPI, run: FleetRun, status: "started" | "completed" | "failed" | "cancelled"): void {
+function emitLifecycle(pi: ExtensionAPI, run: FleetRun, status: "started" | TerminalRunStatus): void {
   const payload = { id: run.id, agent: run.agent, description: run.label, status };
   pi.events.emit("task:subagent:lifecycle", payload);
   if (status === "started") pi.events.emit("subagent:async-started", payload);
@@ -362,7 +508,11 @@ function emitLifecycle(pi: ExtensionAPI, run: FleetRun, status: "started" | "com
 }
 
 function settleRun(pi: ExtensionAPI, runs: Map<string, FleetRun>, history: Map<string, FleetRun>, run: FleetRun, cancelled: boolean): void {
+  if (run.killTimer) clearTimeout(run.killTimer);
+  delete run.killTimer;
   run.completedAt = new Date().toISOString();
+  const status: TerminalRunStatus = cancelled ? "cancelled" : run.error ? "failed" : "completed";
+  run.status = status;
   runs.delete(run.id);
   history.set(run.id, run);
   while (history.size > 12) {
@@ -370,8 +520,7 @@ function settleRun(pi: ExtensionAPI, runs: Map<string, FleetRun>, history: Map<s
     if (!oldest) break;
     history.delete(oldest);
   }
-  emitLifecycle(pi, run, cancelled ? "cancelled" : run.error ? "failed" : "completed");
-  publish(pi, runs, history);
+  emitLifecycle(pi, run, status);
 }
 
 export default function pengusSubagents(pi: ExtensionAPI): void {
@@ -379,20 +528,33 @@ export default function pengusSubagents(pi: ExtensionAPI): void {
 
   const runs = new Map<string, FleetRun>();
   const history = new Map<string, FleetRun>();
+  const fleetViews = new Set<FleetView>();
   let currentSessionId: string | undefined;
+  let fleetContext: Pick<ExtensionCommandContext, "ui" | "mode"> | undefined;
+  let sessionGeneration = 0;
+
+  const viewRows = (): FleetRun[] => [...runs.values(), ...history.values()];
+
+  const refreshFleetViews = (): void => {
+    if (fleetViews.size === 0) return;
+    const rows = viewRows();
+    for (const view of fleetViews) view.setRuns(rows);
+  };
 
   const setStatus = (): void => {
     publish(pi, runs, history);
+    refreshFleetViews();
   };
 
-  const stopRun = (run: FleetRun): void => {
+  const stopRun = (run: FleetRun, reason = "Cancelled."): void => {
     if (!run.child || run.status === "stopping") return;
+    run.error ??= reason;
     run.status = "stopping";
     setStatus();
-    run.child.kill("SIGTERM");
     const child = run.child;
-    const killTimer = setTimeout(() => child.kill("SIGKILL"), 2_000);
-    killTimer.unref();
+    child.kill("SIGTERM");
+    run.killTimer = setTimeout(() => child.kill("SIGKILL"), 2_000);
+    run.killTimer.unref?.();
   };
 
   const launch = (
@@ -400,6 +562,7 @@ export default function pengusSubagents(pi: ExtensionAPI): void {
     profile: Profile,
     model: { provider?: string; id?: string } | undefined,
     thinkingLevel: string,
+    extensions: string[],
     timeoutMs: number,
     cwd: string,
     signal: AbortSignal | undefined,
@@ -407,7 +570,7 @@ export default function pengusSubagents(pi: ExtensionAPI): void {
   ): Promise<void> => new Promise((resolve, reject) => {
     const agentDir = getAgentDir();
     const command = childPiCommand();
-    const child = spawn(command.command, [...command.args, ...buildChildArgs(profile, model, thinkingLevel, timeoutMs, run.task)], {
+    const child = spawn(command.command, [...command.args, ...buildChildArgs(profile, model, thinkingLevel, extensions, run.task)], {
       cwd,
       env: {
         ...process.env,
@@ -425,27 +588,30 @@ export default function pengusSubagents(pi: ExtensionAPI): void {
       if (event.type === "message_end") {
         const message = event.message as { role?: unknown } | undefined;
         if (message?.role === "assistant") {
-          run.output = assistantText(message).slice(0, 100_000);
-          if (run.output) onUpdate?.(run.output);
+          run.streamingOutput = undefined;
+          run.output = stripTerminalControls(assistantText(message)).slice(0, 100_000);
+          if (run.output) {
+            refreshFleetViews();
+            onUpdate?.(run.output);
+          }
         }
       } else if (event.type === "message_update") {
         const update = event.assistantMessageEvent as { type?: unknown; delta?: unknown } | undefined;
-        if (update?.type === "text_delta" && typeof update.delta === "string" && !run.output) {
-          onUpdate?.(update.delta.slice(0, 2_000));
+        if (update?.type === "text_delta" && typeof update.delta === "string") {
+          run.streamingOutput = ((run.streamingOutput ?? "") + update.delta).slice(-12_000);
+          if (!run.output) onUpdate?.(update.delta.slice(0, 2_000));
         }
       }
     });
     let stderr = "";
-    let cancelled = false;
     let settled = false;
     const timeout = setTimeout(() => {
       run.error = `Timed out after ${Math.round(timeoutMs / 1000)} seconds.`;
-      stopRun(run);
+      stopRun(run, run.error);
     }, timeoutMs);
     timeout.unref();
 
     const abort = () => {
-      cancelled = true;
       run.error = "Cancelled.";
       stopRun(run);
     };
@@ -462,15 +628,21 @@ export default function pengusSubagents(pi: ExtensionAPI): void {
       if (settled) return;
       settled = true;
       clearTimeout(timeout);
+      if (run.killTimer) clearTimeout(run.killTimer);
+      delete run.killTimer;
       signal?.removeEventListener("abort", abort);
       run.error = error.message;
-      reject(error);
+      delete run.child;
+      resolve();
     });
     child.on("close", (code) => {
       if (settled) return;
       settled = true;
       clearTimeout(timeout);
+      if (run.killTimer) clearTimeout(run.killTimer);
+      delete run.killTimer;
       signal?.removeEventListener("abort", abort);
+      delete run.child;
       run.exitCode = code;
       parser.end();
       if (code !== 0 && !run.error) run.error = stderr.trim() || `Child Pi exited with code ${code ?? "unknown"}.`;
@@ -486,8 +658,11 @@ export default function pengusSubagents(pi: ExtensionAPI): void {
     if (!task || task.length > MAX_TASK_LENGTH) throw new Error(`task must contain 1–${MAX_TASK_LENGTH} characters.`);
     const profile = resolveProfile(agent, cwd);
     if (!profile) throw new Error(`Unknown agent "${agent}". Use one of: ${Object.keys(BUILTIN_PROFILES).join(", ")} or add ~/.pi/agent/agents/${agent}.md.`);
-    if (profile.tools.split(",").some((tool) => !/^[A-Za-z0-9_*.-]{1,80}$/.test(tool))) throw new Error("Agent profile contains an invalid tools list.");
-    return { agent, task, profile };
+    const tools = profile.tools.split(",");
+    if (tools.some((tool) => !/^[A-Za-z0-9_*.-]{1,80}$/.test(tool))) throw new Error("Agent profile contains an invalid tools list.");
+    const extensions = childExtensions(tools, getAgentDir());
+    const canWrite = ["write", "edit", "bash", "powershell"].some((tool) => matchesTool(tools, tool));
+    return { agent, task, profile, extensions, canWrite };
   };
 
   const validateParams = (params: {
@@ -515,25 +690,31 @@ export default function pengusSubagents(pi: ExtensionAPI): void {
 
   pi.on("session_start", (_event, ctx) => {
     currentSessionId = ctx.sessionManager.getSessionId();
-    publish(pi, runs, history);
+    fleetContext = ctx.mode === "tui" ? ctx : undefined;
+    setStatus();
   });
 
   pi.on("session_shutdown", () => {
+    currentSessionId = undefined;
+    fleetContext = undefined;
+    sessionGeneration += 1;
+    for (const view of fleetViews) view.dispose();
+    fleetViews.clear();
     for (const run of runs.values()) stopRun(run);
     runs.clear();
-    publish(pi, runs, history);
-    currentSessionId = undefined;
+    history.clear();
+    setStatus();
   });
 
   pi.registerTool({
     name: "subagent",
     label: "Subagent",
-    description: "Delegate one bounded task to a focused local Pi agent. Use async=true for background work. The default profiles are scout, researcher, reviewer, worker, oracle, and delegate. User profiles can be added as ~/.pi/agent/agents/<name>.md.",
-    promptSnippet: "Delegate a bounded local task to one focused child Pi agent.",
+    description: "Delegate one bounded task or a parallel batch of independent tasks to focused local Pi agents. Up to three children per session leave a Basalt slot available for the parent. Use async=true only when the parent can continue unrelated work. Profiles include scout, researcher, planner, reviewer, worker, oracle, and delegate. User profiles can be added as ~/.pi/agent/agents/<name>.md.",
+    promptSnippet: "Delegate multi-file exploration, independent review, and long verification by default. Batch independent work with tasks[].",
     promptGuidelines: [
-      "Use subagent only when the user requested delegation or the task explicitly authorizes it.",
-      "Give subagent a narrow, self-contained task and require evidence in the result.",
-      "Use reviewer for read-only review, scout for reconnaissance, and worker for edits.",
+      "Delegate by default for multi-file exploration, independent review, or long verification. When the split is clear, make the delegation your first work step and give each child a self-contained task with an evidence requirement.",
+      "For two or three independent tasks, pass tasks[] in one call. Foreground is the default when you need all results to continue. Set async=true when you can make useful progress on unrelated work while they run.",
+      "Use reviewer for read-only review, scout for reconnaissance, planner for design, and worker for edits. This tool runs children in the current checkout. Batch one writer with read-only roles, and keep parent edits out of that checkout while a child writes. Keep trivial tasks, tightly coupled edits, and final synthesis inline.",
     ],
     parameters: Type.Object({
       action: Type.Optional(Type.String({ enum: ["status"], description: "Return the current active run snapshot" })),
@@ -561,6 +742,14 @@ export default function pengusSubagents(pi: ExtensionAPI): void {
       if (runs.size + validated.tasks.length > MAX_ACTIVE_RUNS) {
         return { content: [{ type: "text", text: `The local agent limit is ${MAX_ACTIVE_RUNS}; check /subagents or wait for a run to finish.` }], details: {}, isError: true };
       }
+      const requestedWriters = validated.tasks.filter((task) => task.canWrite).length;
+      if (requestedWriters > 1 || (requestedWriters && [...runs.values()].some((run) => run.canWrite))) {
+        return {
+          content: [{ type: "text", text: "Only one writing subagent can run in this checkout at a time. Wait for it to finish or batch a writer with read-only roles." }],
+          details: {},
+          isError: true,
+        };
+      }
       const scheduled = validated.tasks.map((task) => {
         const run: FleetRun = {
           id: randomUUID().slice(0, 8),
@@ -568,19 +757,21 @@ export default function pengusSubagents(pi: ExtensionAPI): void {
           label: `${task.agent}: ${task.task.slice(0, 70)}`,
           task: task.task,
           status: "starting",
+          canWrite: task.canWrite,
           startedAt: new Date().toISOString(),
           output: "",
         };
         runs.set(run.id, run);
         emitLifecycle(pi, run, "started");
-        return { run, profile: task.profile };
+        return { run, profile: task.profile, extensions: task.extensions };
       });
-      publish(pi, runs, history);
+      setStatus();
+      const ownerGeneration = sessionGeneration;
       const ctxModel = ctx.model ? { provider: ctx.model.provider, id: ctx.model.id } : undefined;
       const thinking = String(ctx.thinkingLevel ?? "medium");
-      const executeRun = async (run: FleetRun, profile: Profile, childSignal: AbortSignal | undefined): Promise<FleetRun> => {
+      const executeRun = async ({ run, profile, extensions }: (typeof scheduled)[number], childSignal: AbortSignal | undefined): Promise<FleetRun> => {
         try {
-          await launch(run, profile, ctxModel, thinking, validated.action === "run" ? validated.timeoutMs : MAX_TIMEOUT_MS, ctx.cwd, childSignal, (text) => {
+          await launch(run, profile, ctxModel, thinking, extensions, validated.timeoutMs, ctx.cwd, childSignal, (text) => {
             if (!validated.isAsync) onUpdate?.({
               content: [{ type: "text", text: `Subagent ${run.agent} is working. ${cleanText(text, 180)}` }],
               details: { runId: run.id, status: run.status },
@@ -589,17 +780,24 @@ export default function pengusSubagents(pi: ExtensionAPI): void {
         } catch (error) {
           run.error = error instanceof Error ? error.message : String(error);
         }
+        if (ownerGeneration !== sessionGeneration) {
+          if (run.killTimer) clearTimeout(run.killTimer);
+          run.status = "cancelled";
+          return run;
+        }
         settleRun(pi, runs, history, run, run.error === "Cancelled." || childSignal?.aborted === true);
+        setStatus();
         return run;
       };
 
       if (validated.isAsync) {
-        void Promise.all(scheduled.map(({ run, profile }) => executeRun(run, profile, undefined))).then((completed) => {
-          if (currentSessionId === ctx.sessionManager.getSessionId()) {
+        const scheduledSessionId = ctx.sessionManager.getSessionId();
+        void Promise.all(scheduled.map((task) => executeRun(task, undefined))).then((completed) => {
+          if (ownerGeneration === sessionGeneration && currentSessionId === scheduledSessionId) {
             const outcome = completed.map((run) => run.error
               ? `${run.agent} (${run.id}) ${run.error === "Cancelled." ? "was cancelled" : "failed"}: ${run.error}`
               : `${run.agent} (${run.id}) completed.\n\n${run.output}`).join("\n\n---\n\n");
-            pi.sendMessage({ customType: "pengus-subagent-result", content: outcome, display: true, details: { runs: completed.map((run) => ({ runId: run.id, agent: run.agent, status: run.error ? "failed" : "completed" })) } }, {
+            pi.sendMessage({ customType: "pengus-subagent-result", content: outcome, display: true, details: { runs: completed.map((run) => ({ runId: run.id, agent: run.agent, status: run.status })) } }, {
               deliverAs: "followUp",
               triggerTurn: true,
             });
@@ -611,32 +809,21 @@ export default function pengusSubagents(pi: ExtensionAPI): void {
         };
       }
 
-      const completed = await Promise.all(scheduled.map(({ run, profile }) => executeRun(run, profile, signal)));
+      const completed = await Promise.all(scheduled.map((task) => executeRun(task, signal)));
       const failed = completed.filter((run) => run.error);
       return {
         content: [{ type: "text", text: completed.map((run) => run.error
           ? `${run.agent} (${run.id}) failed: ${run.error}`
           : `${run.agent} (${run.id}) completed.\n\n${run.output}`).join("\n\n---\n\n") }],
-        details: { runs: completed.map((run) => ({ runId: run.id, agent: run.agent, status: run.error ? "failed" : "completed", exitCode: run.exitCode })) },
+        details: { runs: completed.map((run) => ({ runId: run.id, agent: run.agent, status: run.status, exitCode: run.exitCode })) },
         ...(failed.length ? { isError: true } : {}),
       };
     },
   });
 
-  pi.registerCommand("subagents", {
-    description: "Show active local subagent runs",
-    handler: (_args, ctx) => {
-      const snapshot = fleetSnapshot([...runs.values(), ...history.values()]);
-      const text = snapshot.runs.length
-        ? snapshot.runs.map((run) => `${run.id}  ${run.agent}  ${run.status}  ${cleanText(run.label, 96)}`).join("\n")
-        : "No local subagent runs are active.";
-      ctx.ui.notify(text, "info");
-    },
-  });
-
   pi.registerCommand("subagents-stop", {
     description: "Stop a local subagent run by id, or stop all runs",
-    handler: (args, ctx) => {
+    handler: async (args, ctx) => {
       const target = args.trim();
       const selected = target === "all" ? [...runs.values()] : [...runs.values()].filter((run) => run.id === target);
       if (selected.length === 0) {
@@ -648,38 +835,47 @@ export default function pengusSubagents(pi: ExtensionAPI): void {
     },
   });
 
-  pi.registerCommand("agents", {
-    description: "Open the subagent fleet modal: list runs and view their output",
-    handler: (_args, ctx) => {
-      let fleetTui: TUI | undefined;
-      const toView = (run: FleetRun, status: string): FleetViewRun => ({
-        id: run.id,
-        agent: run.agent,
-        label: run.label,
-        status,
-        ...(run.output !== undefined ? { output: run.output } : {}),
+  const openFleet = async (ctx: Pick<ExtensionCommandContext, "ui" | "mode">): Promise<void> => {
+    if (ctx.mode !== "tui") {
+      ctx.ui.notify("The subagent fleet modal requires interactive TUI mode.", "warning");
+      return;
+    }
+    await ctx.ui.custom<void>((tui, theme, keybindings, done) => {
+      let view: FleetView;
+      view = new FleetView(tui, theme, keybindings, viewRows(), () => {
+        fleetViews.delete(view);
+        view.dispose();
+        done(undefined);
       });
-      const rows = [
-        ...[...runs.values()].map((run) => toView(run, run.status)),
-        ...[...history.values()].map((run) => toView(run, run.error ? "failed" : "completed")),
-      ];
-      void ctx.ui.custom((tui, theme, keybindings, done) => {
-        fleetTui = tui;
-        return new FleetView(tui, theme, keybindings, rows, done);
-      }, {
-        overlay: true,
-        overlayOptions: () => ({
-          width: Math.max(64, Math.min((fleetTui?.terminal.columns ?? 100) - 6, 120)),
-          minWidth: 64,
-          margin: 1,
-        }),
-      });
-    },
+      fleetViews.add(view);
+      return view;
+    }, {
+      overlay: true,
+      overlayOptions: MODAL_OPTIONS,
+    });
+  };
+
+  pi.events.on(OPEN_FLEET_EVENT, (payload) => {
+    const request = payload as { handled?: boolean } | undefined;
+    const ctx = fleetContext;
+    if (request?.handled !== false || ctx === undefined || fleetViews.size > 0
+      || runs.size + history.size === 0) return;
+    request.handled = true;
+    void openFleet(ctx).catch((error: unknown) => {
+      if (fleetContext === ctx) ctx.ui.notify(`Could not open subagents: ${String(error)}`, "error");
+    });
   });
+
+  for (const name of ["agents", "subagents"]) {
+    pi.registerCommand(name, {
+      description: "Open the subagent fleet modal: list runs and view their output",
+      handler: (_args, ctx) => openFleet(ctx),
+    });
+  }
 
   pi.registerCommand("subagents-result", {
     description: "Show the result of a completed local subagent run",
-    handler: (args, ctx) => {
+    handler: async (args, ctx) => {
       const run = history.get(args.trim());
       if (!run) {
         ctx.ui.notify("No retained result found for that run id.", "warning");

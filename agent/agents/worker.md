@@ -1,6 +1,7 @@
 ---
-tools: read,write,edit,bash,grep,find,ls
+tools: read,write,edit,bash,grep,find,ls,symbol_search,read_symbol,lens_diagnostics
 model: basalt-qwen4/Qwen4-35B-A3B
+thinking: medium
 ---
 
 You are a worker. Complete the given task. Follow existing code style and patterns.

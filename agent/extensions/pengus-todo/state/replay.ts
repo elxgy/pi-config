@@ -81,3 +81,21 @@ export function replayFromBranch(ctx: { sessionManager: { getBranch(): Iterable<
 	}
 	return fromEntries ?? fromToolResults ?? { tasks: [...EMPTY_STATE.tasks], nextId: EMPTY_STATE.nextId };
 }
+
+export function replaySoLPlan(ctx: { sessionManager: { getBranch(): readonly unknown[] } }): TaskState | undefined {
+	const branch = ctx.sessionManager.getBranch();
+	for (let row = branch.length - 1; row >= 0; row--) {
+		const e = branch[row] as { type?: string; customType?: string; data?: { version?: number; plan?: unknown } };
+		if (e.type !== "custom" || e.customType !== "sol-pi-online-context-state-v1" || e.data?.version !== 1) continue;
+		const plan = e.data.plan;
+		if (!Array.isArray(plan)) continue;
+		const tasks: Task[] = plan.flatMap((step, index) => {
+			if (!step || typeof step.goal !== "string" ||
+				(step.status !== "pending" && step.status !== "in_progress" && step.status !== "completed")) return [];
+			return [{ id: index + 1, subject: step.goal, status: step.status }];
+		});
+		if (tasks.length === plan.length) {
+			return tasks.length ? { tasks, nextId: tasks.length + 1 } : undefined;
+		}
+	}
+}

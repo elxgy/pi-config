@@ -1,10 +1,10 @@
-import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import {
   applyTaskMutation,
   changesState,
 } from "./pengus-todo/state/state-reducer.ts";
 import { selectTasksByStatus, selectTodoCounts, selectTodoSidebar, selectVisibleTasks } from "./pengus-todo/state/selectors.ts";
-import { replayFromBranch } from "./pengus-todo/state/replay.ts";
+import { replayFromBranch, replaySoLPlan } from "./pengus-todo/state/replay.ts";
 import type { TaskState } from "./pengus-todo/state/state.ts";
 import {
   clearActiveRenderSession,
@@ -63,6 +63,20 @@ const DEFAULT_PROMPT_GUIDELINES = [
 ];
 
 export default function pengusTodo(pi: ExtensionAPI): void {
+  const planTool = "update_plan";
+  let managesPlanningTools = false;
+
+  const selectPlanningTool = (ctx: ExtensionContext, legacy: TaskState): void => {
+    if (!managesPlanningTools) return;
+    const unfinished = legacy.tasks.some((task) => task.status === "pending" || task.status === "in_progress");
+    const activePlan = unfinished && !replaySoLPlan(ctx) ? TOOL_NAME : planTool;
+    const inactivePlan = activePlan === TOOL_NAME ? planTool : TOOL_NAME;
+    const tools = pi.getActiveTools();
+    if (!tools.includes(activePlan) || tools.includes(inactivePlan)) {
+      pi.setActiveTools([...tools.filter((tool) => tool !== inactivePlan && tool !== activePlan), activePlan]);
+    }
+  };
+
   pi.registerTool({
     name: TOOL_NAME,
     label: TOOL_LABEL,
@@ -95,14 +109,14 @@ export default function pengusTodo(pi: ExtensionAPI): void {
   });
 
   pi.registerCommand(COMMAND_NAME, {
-    description: "Show tasks on the current branch, grouped by status",
+    description: "Show the working plan on the current branch, grouped by status",
     handler: async (_args, ctx) => {
       if (!ctx.hasUI) {
         ctx.ui.notify(ERR_REQUIRES_INTERACTIVE, "error");
         return;
       }
 
-      const state = getState(sid(ctx));
+      const state = replaySoLPlan(ctx) ?? getState(sid(ctx));
       const visible = selectVisibleTasks(state);
       if (visible.length === 0) {
         ctx.ui.notify(MSG_NO_TODOS, "info");
@@ -123,7 +137,7 @@ export default function pengusTodo(pi: ExtensionAPI): void {
         ["in_progress", "◐"],
         ["completed", "✓"],
       ] as const) {
-        const tasks = groups[status];
+        const tasks = groups[status === "in_progress" ? "inProgress" : status];
         if (tasks.length === 0) continue;
         lines.push(`── ${formatStatusLabel(status)} ──`);
         lines.push(...tasks.map((task) => formatCommandTaskLine(task, glyph)));
@@ -136,14 +150,28 @@ export default function pengusTodo(pi: ExtensionAPI): void {
 
   pi.on("session_start", (_event, ctx) => {
     const sessionId = sid(ctx);
-    replaceState(sessionId, replayFromBranch(ctx));
+    const tools = pi.getActiveTools();
+    managesPlanningTools = tools.includes(TOOL_NAME) && tools.includes(planTool);
+    const state = replayFromBranch(ctx);
+    replaceState(sessionId, state);
+    selectPlanningTool(ctx, state);
     if (ctx.hasUI && getActiveRenderSession() === "") setActiveRenderSession(sessionId);
     publishSidebarState(pi, sessionId, getState(sessionId));
   });
 
-  const replay = (ctx: Parameters<typeof sid>[0] & Parameters<typeof replayFromBranch>[0]) => {
+  pi.on("before_agent_start", (_event, ctx) => {
+    const tools = pi.getActiveTools();
+    if (tools.includes(TOOL_NAME) && tools.includes(planTool)) {
+      managesPlanningTools = true;
+      selectPlanningTool(ctx, getState(sid(ctx)));
+    }
+  });
+
+  const replay = (ctx: ExtensionContext) => {
     const sessionId = sid(ctx);
-    replaceState(sessionId, replayFromBranch(ctx));
+    const state = replayFromBranch(ctx);
+    replaceState(sessionId, state);
+    selectPlanningTool(ctx, state);
     if (ctx.hasUI && sessionId === getActiveRenderSession()) {
       publishSidebarState(pi, sessionId, getState(sessionId));
     }
@@ -153,6 +181,7 @@ export default function pengusTodo(pi: ExtensionAPI): void {
 
   pi.on("session_shutdown", (_event, ctx) => {
     const sessionId = sid(ctx);
+    managesPlanningTools = false;
     evictSession(sessionId);
     if (sessionId === getActiveRenderSession()) clearActiveRenderSession();
   });

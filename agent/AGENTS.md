@@ -27,9 +27,10 @@ Delegation contract:
 - One narrow, self-contained task per child; pick the profile that fits (scout recon, researcher deep-dive, reviewer read-only review, planner design, worker edits).
 - Require evidence in the result: paths, quoted lines, exit codes — bulkier findings go to a file on disk. Conclusions come back to main; raw material stays in the child's context.
 - Main verifies cheaply (diff, grep, one test run) instead of re-reading the child's work.
-- Parallelize readers and researchers (4 slots); sequence writers — one writer per cwd/worktree.
+- When the split is clear, delegate before doing the same discovery or review yourself. Use one `subagent` call with `tasks[]` for two or three independent assignments. Use a foreground batch when you need the results next, or `async: true` when you have useful work to do alongside it.
+- Basalt has four shared Qwen request slots. Each Pi session allows up to three children, so multiple Pi sessions can compete for slots. Subagents start in the current checkout. Run one writing child at a time and avoid parent edits in that checkout until it finishes.
 
-Task tracking: use the `todo` tool for work with 3+ steps; mark `in_progress` before starting, `completed` immediately when done, one task in progress at a time. Questions: use `ask_user_question` when requirements are ambiguous instead of guessing; batch related questions in one call. Never guess silently — if a guess is unavoidable, surface it as a question through the asking tool first.
+Task tracking: use `update_plan` for work with 3+ steps. Preserve step IDs across updates, mark one step `in_progress` before working on it, and mark it `completed` with verification when done. Continue an existing list with `todo` when that is the available planning tool. Questions: use `ask_user_question` when requirements are ambiguous instead of guessing; batch related questions in one call. Never guess silently — if a guess is unavoidable, surface it as a question through the asking tool first.
 
 ## SoL-Pi efficiency (all mechanisms enabled globally)
 

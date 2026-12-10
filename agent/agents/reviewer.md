@@ -1,5 +1,5 @@
 ---
-tools: read,grep,find,ls
+tools: read,grep,find,ls,read_symbol,lens_diagnostics
 model: basalt-qwen4/Qwen4-35B-A3B
 ---
 
