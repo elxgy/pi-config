@@ -616,6 +616,7 @@ type StripState = {
   running: boolean;
   subagents: number;
   tools: number;
+  pulsePhase: number;
 };
 
 function buildStrip(
@@ -639,8 +640,13 @@ function buildStrip(
           continue;
         }
         if (entry.id === "interrupt") {
-          if (state.running) segments.push(theme.fg("accent", "········") + " "
-            + theme.fg("text", "esc") + theme.fg("dim", " interrupt"));
+          if (state.running) {
+            // Chase: one bright dot cycles through the row while a turn runs.
+            const hot = state.pulsePhase % 8;
+            const dots = Array.from({ length: 8 }, (_, index) =>
+              theme.fg(index === hot ? "accent" : "dim", "·")).join("");
+            segments.push(dots + " " + theme.fg("text", "esc") + theme.fg("dim", " interrupt"));
+          }
           continue;
         }
         if (entry.id === "counts") {
@@ -2765,6 +2771,7 @@ export default function pengusShell(pi: ExtensionAPI): void {
         running,
         subagents: fleetTotal,
         tools: activeTools.size,
+        pulsePhase,
       }), theme);
     });
     // Accent-boxed editor: wrap whatever editor pi or another extension
