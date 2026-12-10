@@ -444,6 +444,7 @@ function buildStrip(
 // editor and paint an accent column over its left edge. Input, submit,
 // history, keybindings and the embedded working status all delegate to the
 // inner editor.
+
 // pi's duck-typed editor extras (callbacks, autocomplete wiring, the embedded
 // working status, focus). All optional, so an EditorComponent fits structurally.
 type EditorFieldBag = {
@@ -453,6 +454,7 @@ type EditorFieldBag = {
   insertTextAtCursor?: EditorComponent["insertTextAtCursor"];
   getExpandedText?: EditorComponent["getExpandedText"];
   getCursor?: () => { line: number; col: number };
+  getPaddingX?: () => number;
   setAutocompleteProvider?: EditorComponent["setAutocompleteProvider"];
   setPaddingX?: EditorComponent["setPaddingX"];
   setAutocompleteMaxVisible?: EditorComponent["setAutocompleteMaxVisible"];
@@ -481,8 +483,7 @@ function boxedEditor(inner: EditorComponent, getTheme: () => Theme): EditorCompo
   // the fill block floats without a frame. Blanking (not repainting fg/bg:
   // userMessageBg is a background slot, fg() throws on it) keeps glyphs that
   // carry their own fg, like the working status, intact.
-  (inner as { borderColor?: (text: string) => string }).borderColor =
-    (text) => text.replaceAll("─", " ");
+  inner.borderColor = (text) => text.replaceAll("─", " ");
   const boxed: EditorComponent = {
     render(width: number): string[] {
       const theme = getTheme();
@@ -527,7 +528,7 @@ function boxedEditor(inner: EditorComponent, getTheme: () => Theme): EditorCompo
     });
   }
   for (const key of ["addToHistory", "insertTextAtCursor", "getExpandedText",
-    "getCursor", "setAutocompleteProvider", "setAutocompleteMaxVisible",
+    "getCursor", "getPaddingX", "setAutocompleteProvider", "setAutocompleteMaxVisible",
     "setWorkingStatusIndicator"] as const) {
     const method = innerFields[key];
     if (typeof method === "function") {
@@ -624,7 +625,7 @@ function buildPanel(
       // the value; separation below the last row is plain background.
       const valueWidth = Math.max(0, width - 2 - LABEL_WIDTH - 1);
       const row = (label: string, value: string): string =>
-        `  ${theme.fg("dim", label.padEnd(LABEL_WIDTH).slice(0, LABEL_WIDTH))} ${value}`;
+        `  ${theme.fg("dim", label.padEnd(LABEL_WIDTH))} ${value}`;
       const lines: string[] = [];
       if (data !== undefined) {
         const clip = (text: string): string => truncateToWidth(text, valueWidth);
@@ -1506,9 +1507,10 @@ const TOOL_LABELS = {
 } satisfies Record<string, string>;
 
 // builtin-tool-renderer.ts re-registers these under the same names; it owns
-// their display, so the compact wrapper skips them.
+// their display, so the compact wrapper skips them. powershell is not
+// re-registered there and stays on the compact path (TOOL_LABELS covers it).
 const BUILTIN_TOOL_NAMES = new Set([
-  "read", "bash", "powershell", "edit", "write", "grep", "find", "ls",
+  "read", "bash", "edit", "write", "grep", "find", "ls",
 ]);
 
 /** Arguments that best identify a call to a tool this view knows nothing else about. */
@@ -1744,9 +1746,12 @@ function createCompactRenderers(
         row.nativeCall = renderNativeCall(args, theme, nativeContext(context, row, row.nativeCall));
       }
       if (context.executionStarted) row.startedAt ??= Date.now();
-      const live = context.executionStarted && context.isPartial && !context.isError;
-      // Actual execution events exclude history rebuilding and HTML export's partial call context.
-      if (live && !context.expanded && running.has(context.toolCallId)) {
+      // Actual execution events exclude history rebuilding and HTML export's
+      // partial call context: only a toolCallId live in `running` pulses or
+      // shows the running row.
+      const live = context.executionStarted && context.isPartial && !context.isError
+        && running.has(context.toolCallId);
+      if (live && !context.expanded) {
         running.set(context.toolCallId, row);
         if (!row.pulse) {
           row.pulseBright = true;

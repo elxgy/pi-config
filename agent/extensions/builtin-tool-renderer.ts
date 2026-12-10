@@ -187,9 +187,12 @@ function flatCallRow(
 ): Component {
   const row = rowState(context);
   const pad = " ".repeat(context.outputPad);
-  const live = context.executionStarted && context.isPartial && !context.isError;
-  // Actual execution events exclude history rebuilding and HTML export's partial call context.
-  if (live && running.has(context.toolCallId)) {
+  // Actual execution events exclude history rebuilding and HTML export's
+  // partial call context: only a toolCallId live in `running` pulses or shows
+  // the running row.
+  const live = context.executionStarted && context.isPartial && !context.isError
+    && running.has(context.toolCallId);
+  if (live) {
     running.set(context.toolCallId, row);
     if (!row.pulse) {
       row.pulseBright = true;
