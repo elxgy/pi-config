@@ -19,13 +19,10 @@
   "tuiMode": "fullscreen",
   "packages": [
     "npm:pi-web-access",
-    "npm:@juicesharp/rpiv-ask-user-question",
-    "npm:@juicesharp/rpiv-todo",
     "npm:pi-lens",
     "npm:pi-simplify",
     "npm:pi-mcp-adapter",
-    "git:github.com/NVlabs/SoL-Pi",
-    "npm:pi-subagents"
+    "git:github.com/NVlabs/SoL-Pi"
   ],
   "enabledModels": [
     "basalt-qwen4/Qwen4-35B-A3B",
@@ -49,7 +46,6 @@
   "extensionChangelogVersions": {
     "{\"source\":\"npm:pi-web-access\",\"scope\":\"user\"}": "0.48.0",
     "{\"source\":\"npm:pi-lens\",\"scope\":\"user\"}": "4.6.0",
-    "{\"source\":\"npm:pi-mcp-adapter\",\"scope\":\"user\"}": "7.0.1",
-    "{\"source\":\"npm:pi-subagents\",\"scope\":\"user\"}": "0.84.0"
+    "{\"source\":\"npm:pi-mcp-adapter\",\"scope\":\"user\"}": "7.0.1"
   }
 }

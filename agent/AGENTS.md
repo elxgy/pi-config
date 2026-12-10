@@ -4,7 +4,7 @@ Simple, balanced defaults. Explain briefly, then act. Small safe changes directl
 
 Be concise but not cold. Plain language, no LLMisms, no hype/impact phrases, no unnecessary blabbering. Show commands and file paths clearly. Always reply in English.
 
-Main agent runs on basalt-qwen4/Qwen4-35B-A3B. Subagents are allowed (pi-subagents): delegate parallel or long-running work to them when it helps; keep small, quick tasks inline. The basalt server runs 4 concurrent slots (max-running), so a main agent plus a few children decode together.
+Main agent runs on basalt-qwen4/Qwen4-35B-A3B. Subagents are allowed (pengus-subagents): delegate parallel or long-running work to them when it helps; keep small, quick tasks inline. The basalt server runs 4 concurrent slots (max-running), so a main agent plus a few children decode together.
 
 Context discipline (selective reading — the NVIDIA paper's shared rule):
 - Never paste large inputs (long files, logs, web pages, big errors) into the prompt or the chat. Save the full content to a file and read only targeted slices (`grep`, `read` with offset/limit); chat carries conclusions, raw material on disk.

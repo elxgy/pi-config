@@ -1,6 +1,6 @@
 # pi-config
 
-My [pi](https://pi.dev) coding-agent config, reproducible: settings, global `AGENTS.md`, custom theme, extensions (mdlive, vault, tool renderer, pengus-shell), keybindings, teaching skills, and the package list — plus a one-line installer.
+My [pi](https://pi.dev) coding-agent config, reproducible: settings, global `AGENTS.md`, custom theme, local shell, question picker, task tracker, subagents, and other extensions, keybindings, teaching skills, and the package list — plus a one-line installer.
 
 ## Install
 
@@ -28,11 +28,14 @@ Requirements: Linux/macOS, Node.js ≥ 22 with npm, `git`.
 | `~/.pi/agent/extensions/vault.ts` | `/vault` knowledge-vault working set: link a vault, create typed "spaces", inject the space's schema + rules per turn |
 | `~/.pi/agent/vault/profiles/*.md` | declarative space profiles (`project`, `study`) — add a domain by writing markdown, no code |
 | `~/.pi/agent/extensions/builtin-tool-renderer.ts` | compact call/result rendering for the built-in tools (`read`, `grep`, `find`, `ls`, `bash`, `edit`, `write`) — same tools, same behavior, nicer output |
-| `~/.pi/agent/extensions/pengus-shell.ts` | the pi chrome: kengus background paint, a live side panel (session, model + thinking, context bar, tokens, cost, git, todo, MCP servers + state, running subagents, statuses) in one color family, an opencode-like runtime-only footer strip (static interrupt dots — the pulse lives on the header spinner — run counts, context, key hints), accent-tinted user message and editor boxes on a tinted panel surface (bar | 1-col gap | fill, cards stop one column short of the panel), slim header, telemetry notify, copy buttons, compact tool view for extension/MCP tools — replaces pi-open-tui and `/dash` |
-| `~/.pi/agent/pengus-shell.json` | chrome config: `panelWidth`, `minWidthForPanel` (validated against `panelWidth + 20`), ordered `panelRows` / `stripSegments` with per-row on/off (`[]` = all default rows on, in default order), `bubbleTintRatio` (accent mixed into the bubble/editor fill), `panelTintRatio` (bg mixed toward the theme surface for the panel column); loaded at session_start — mid-session edits need a session replacement; missing or bad values fall back to the defaults with a notify |
+| `~/.pi/agent/extensions/pengus-shell.ts` | Pi shell with a context and activity sidebar, matching composer and transcript cards, copy buttons, compact tool output, and a runtime footer |
+| `~/.pi/agent/extensions/pengus-questions.ts` | Shell-styled `ask_user_question` picker with options, Markdown previews, and custom answers |
+| `~/.pi/agent/extensions/pengus-todo.ts` | Local `todo` tool with task state saved in the session and surfaced in the shell |
+| `~/.pi/agent/extensions/pengus-subagents.ts` | Local subagent runner with live activity in the shell sidebar |
+| `~/.pi/agent/pengus-shell.json` | chrome config: `panelWidth`, `minWidthForPanel` (keeps at least 20 transcript columns plus the gutter), ordered `panelRows` / `stripSegments` with per-row on/off (`[]` = all default rows on, in default order), `bubbleTintRatio` (accent mixed into the bubble/editor fill), `panelTintRatio` (bg mixed toward the theme surface for the panel column); loaded at session_start — mid-session edits need a session replacement; missing or bad values fall back to the defaults with a notify |
 | `~/.pi/agent/skills/*` | teach / probe / learn-profile / learn-verify / learn-visual (one-to-one tutoring skills) |
 | `~/.config/mcp/mcp.json` | context7 MCP server (no status icon) |
-| pi packages | `pi-web-access`, `pi-subagents`, `pi-lens`, `pi-simplify`, `pi-mcp-adapter`, `rpiv-todo`, `rpiv-ask-user-question`, `SoL-Pi` |
+| pi packages | `pi-web-access`, `pi-lens`, `pi-simplify`, `pi-mcp-adapter`, `SoL-Pi` |
 
 Re-running is safe: files are overwritten from the repo, your `auth.json` and sessions are never touched. An existing `~/.config/mcp/mcp.json` is backed up first.
 
@@ -43,6 +46,12 @@ Re-running is safe: files are overwritten from the repo, your `auth.json` and se
 1. `pi` → `/login` — provider auth (API keys/subscriptions) is deliberately **not** in this repo.
 2. `/model` → Ctrl+S — save your startup default.
 3. `pi list` — confirm packages; `pi update --all` later.
+
+## Local tools
+
+- `ask_user_question` opens the shell-styled picker in Pi. The RPC picker also supports option selection and custom answers. Notes and rendered Markdown previews are available in the terminal.
+- `todo` shows the current branch's progress in the sidebar. Use `/todos` for the full list on small terminals. Existing task entries are read from session history.
+- `subagent` accepts a single task or a bounded parallel task group. Use `/subagents`, `/subagents-stop`, and `/subagents-result` to manage runs in the current session. Saved workflows and cross-session resume from the retired package require a separate migration.
 
 ## Not reproducible (by design)
 
@@ -55,6 +64,7 @@ agent/          # dropped into ~/.pi/agent/
   settings.json  AGENTS.md  keybindings.json
   themes/{pengus,kengus}.json
   extensions/{mdlive,vault,builtin-tool-renderer,pengus-shell}.ts
+  extensions/{pengus-questions,pengus-todo,pengus-subagents}.ts
   vault/profiles/{project,study}.md
   skills/{teach,probe,learn-*}
 config/mcp.json # → ~/.config/mcp/mcp.json
