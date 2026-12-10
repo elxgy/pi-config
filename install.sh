@@ -57,6 +57,7 @@ cp "$TMP/repo/agent/extensions/pengus-questions.ts" "$AGENT_DIR/extensions/pengu
 cp "$TMP/repo/agent/extensions/pengus-todo.ts" "$AGENT_DIR/extensions/pengus-todo.ts"
 cp -R "$TMP/repo/agent/extensions/pengus-todo" "$AGENT_DIR/extensions/"
 cp "$TMP/repo/agent/extensions/pengus-subagents.ts" "$AGENT_DIR/extensions/pengus-subagents.ts"
+cp -R "$TMP/repo/agent/extensions/pi-basalt-phases" "$AGENT_DIR/extensions/"
 # pi loads every *.ts AND *.js in extensions/ — a stale compiled copy next to
 # the source makes the loader register each tool twice ("Tool ... conflicts").
 rm -f "$AGENT_DIR/extensions"/*.js

@@ -1,0 +1,13 @@
+{
+  "name": "pi-basalt-phases",
+  "version": "0.0.1",
+  "description": "Phase-triggered weight hot-swapping orchestration for Pi + Basalt (Project SWARM)",
+  "keywords": ["pi-package"],
+  "type": "module",
+  "pi": {
+    "extensions": ["./src/index.ts"]
+  },
+  "peerDependencies": {
+    "@earendil-works/pi-coding-agent": "1.9.0"
+  }
+}

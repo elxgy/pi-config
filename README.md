@@ -32,6 +32,7 @@ Requirements: Linux/macOS, Node.js ≥ 22 with npm, `git`.
 | `~/.pi/agent/extensions/pengus-questions.ts` | Shell-styled `ask_user_question` picker with options, Markdown previews, and custom answers |
 | `~/.pi/agent/extensions/pengus-todo.ts` | Local `todo` tool with task state saved in the session and surfaced in the shell |
 | `~/.pi/agent/extensions/pengus-subagents.ts` | Local subagent runner with live activity in the shell sidebar |
+| `~/.pi/agent/extensions/pi-basalt-phases/` | Project SWARM's Pi side (skeleton): phase-triggered Basalt hot-swap orchestration — provider/virtual-model routing, phase store, telemetry. Developed with `~/Projects/SWARM`; loaded via the `pi.extensions` manifest |
 | `~/.pi/agent/pengus-shell.json` | chrome config: `panelWidth`, `minWidthForPanel` (keeps at least 20 transcript columns plus the gutter), ordered `panelRows` / `stripSegments` with per-row on/off (`[]` = all default rows on, in default order), `bubbleTintRatio` (accent mixed into the bubble/editor fill), `panelTintRatio` (bg mixed toward the theme surface for the panel column); loaded at session_start — mid-session edits need a session replacement; missing or bad values fall back to the defaults with a notify |
 | `~/.pi/agent/skills/*` | teach / probe / learn-profile / learn-verify / learn-visual (one-to-one tutoring skills) |
 | `~/.config/mcp/mcp.json` | context7 MCP server (no status icon) |
