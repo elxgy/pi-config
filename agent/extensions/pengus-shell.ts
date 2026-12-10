@@ -147,17 +147,17 @@ function orderedRows<T extends string>(
 
 // Validated read of the agent-dir config: every bad value falls back to its
 // default and the key names ride one notify; a missing file stays silent.
-function loadShellConfig(path: string, notify: (keys: string[]) => void): ShellConfig {
+function loadShellConfig(path: string, notify: (message: string) => void): ShellConfig {
   const config = defaultShellConfig();
   let raw: unknown;
   try {
     raw = JSON.parse(readFileSync(path, "utf-8"));
   } catch (error) {
-    if ((error as { code?: string }).code !== "ENOENT") notify(["(json)"]);
+    if ((error as { code?: string }).code !== "ENOENT") notify("could not read config — defaults kept");
     return config;
   }
   if (typeof raw !== "object" || raw === null || Array.isArray(raw)) {
-    notify(["(json)"]);
+    notify("config is not a JSON object — defaults kept");
     return config;
   }
   const record = raw as Record<string, unknown>;
@@ -185,11 +185,13 @@ function loadShellConfig(path: string, notify: (keys: string[]) => void): ShellC
   config.stripSegments = orderedRows(record.stripSegments, STRIP_SEGMENT_IDS, rejected, "stripSegments");
   // The main column keeps 20 columns beside the panel; a too-small
   // minWidthForPanel would collapse it, so the pair is validated together.
+  let raised = false;
   if (config.minWidthForPanel < config.panelWidth + 20) {
     config.minWidthForPanel = config.panelWidth + 20;
-    rejected.push("minWidthForPanel");
+    raised = true;
   }
-  if (rejected.length > 0) notify([...new Set(rejected)]);
+  if (rejected.length > 0) notify(`ignored bad config value(s) ${[...new Set(rejected)].join(", ")} — defaults kept for those`);
+  if (raised) notify(`minWidthForPanel below the panelWidth + 20 floor — raised to ${config.minWidthForPanel}`);
   return config;
 }
 
@@ -557,8 +559,9 @@ function buildStrip(
       const hintsWidth = hintsOn ? visibleWidth(hints) : 0;
       // Keep the longest contiguous priority prefix that fits in the row; the
       // right-aligned hints are lowest priority and only join leftover space.
-      // The last column stays base bg: the strip is in the main column, whose
-      // right edge meets the panel tint, so nothing may touch it.
+      // Main-column surfaces stop one column short of the panel tint: the
+      // strip lives in the main column, whose right edge meets it. Dock chips
+      // and the telemetry flash are pi-owned exceptions that may touch it.
       const usable = Math.max(1, width - 1);
       const kept: string[] = [];
       let used = 0;
@@ -779,6 +782,8 @@ function withBarGap(line: string, theme: Theme): string {
 // fill instead of shifting it. Text columns never move, hence the mouse
 // forwarding keeps its coordinates.
 function withBarGapGutter(line: string, theme: Theme, width: number): string {
+  // Below four columns there is no gutter to carve out; the bar alone is the
+  // edge of the card. Edge-only degenerate case, never hit at real widths.
   if (width < 4) return withBarGap(line, theme);
   const gap = " ";
   let out = compositeTuiLine(line, theme.fg("accent", "▎"), 0, 1, width);
@@ -844,8 +849,12 @@ function buildPanel(
             const rows = [row("MCP", "")];
             for (const server of data.mcp) {
               const color = mcpStatusColor(server.status);
-              const name = `${theme.fg(color, "•")} ${theme.fg("text", server.name)}`;
               const state = theme.fg(color, server.status);
+              // Clip the name, never the right-aligned state: a long server
+              // name must not push the connection state off the row's edge.
+              const name = truncateToWidth(
+                `${theme.fg(color, "•")} ${theme.fg("text", server.name)}`,
+                Math.max(1, width - 2 - visibleWidth(state) - 2), "…");
               const gap = Math.max(1, width - 2 - visibleWidth(name) - visibleWidth(state));
               rows.push(`  ${name}${" ".repeat(gap)}${state}`);
             }
@@ -873,8 +882,12 @@ function buildPanel(
         return styleTextWithAnsi(padded, undefined, panelBg, {});
       };
       const painted = lines.map(panelRow);
+      // One styled blank row shared by reference: the filler is a single
+      // mechanism, not 400 restyles per frame. 400 rows outlast any terminal
+      // taller than ~400 rows (out of scope); the layout clips the overflow.
+      const blank = panelRow("");
       for (let row = painted.length; row < PANEL_FILL_ROWS; row += 1) {
-        painted.push(panelRow(""));
+        painted.push(blank);
       }
       return painted;
     },
@@ -2117,7 +2130,11 @@ export default function pengusShell(pi: ExtensionAPI): void {
   pi.registerMarkdownTransformer(markCopyScope);
 
   const nudge = (): void => {
-    liveTui?.requestRender();
+    // force: one full redraw per change frame. pi-tui seeds screen rows with
+    // "" and the row diff skips rows equal to previousScreen, so a row that
+    // once screened "" (paintBox skips undefined lines) could freeze blank at
+    // idle; resetRenderState clears previousScreen so every change repaints.
+    liveTui?.requestRender(true);
   };
 
   // Same machinery as the tool-row pulses: an unref'd interval that only exists
@@ -2188,8 +2205,8 @@ export default function pengusShell(pi: ExtensionAPI): void {
 
   pi.on("session_start", (_event, ctx) => {
     lastCtx = ctx;
-    shellConfig = loadShellConfig(join(getAgentDir(), "pengus-shell.json"), (keys) => {
-      if (ctx.hasUI) ctx.ui.notify(`pengus-shell: ignored bad config value(s) ${keys.join(", ")} — defaults kept for those`, "warning");
+    shellConfig = loadShellConfig(join(getAgentDir(), "pengus-shell.json"), (message) => {
+      if (ctx.hasUI) ctx.ui.notify(`pengus-shell: ${message}`, "warning");
     });
     configRevision += 1;
     refreshSnapshot();
