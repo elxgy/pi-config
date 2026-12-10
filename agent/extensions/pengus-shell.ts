@@ -684,31 +684,11 @@ type EditorFieldBag = {
 class ShellEditor extends CustomEditor {
   bottomRow = "";
 
-  constructor(
-    tui: TUI,
-    theme: ConstructorParameters<typeof CustomEditor>[1],
-    keybindings: ConstructorParameters<typeof CustomEditor>[2],
-    private readonly getData: () => PanelData | undefined,
-    private readonly getTheme: () => Theme,
-  ) {
-    super(tui, theme, keybindings);
-  }
-
+  // boxedEditor reads bottomRow to separate the editable rows from the
+  // completion menu. The model + thinking level that used to render here moved
+  // to the panel's model row; the native (borderColor-blanked) rule stays.
   protected override renderBottomBorder(width: number, hiddenLineCount: number): string {
-    const data = this.getData();
-    if (hiddenLineCount > 0 || !data?.modelId || width < 20) {
-      this.bottomRow = super.renderBottomBorder(width, hiddenLineCount);
-      return this.bottomRow;
-    }
-    const theme = this.getTheme();
-    const detail = data.thinkingLevel && data.thinkingLevel !== "off"
-      ? theme.fg("dim", "  ·  ") + theme.fg("accent", data.thinkingLevel)
-      : "";
-    const available = width - COMPOSER_PADDING - 2;
-    const model = truncateToWidth(theme.fg("muted", data.modelId),
-      Math.max(1, available - visibleWidth(detail)), "…");
-    this.bottomRow = " ".repeat(COMPOSER_PADDING) + model + detail
-      + " ".repeat(Math.max(0, width - COMPOSER_PADDING - visibleWidth(model + detail)));
+    this.bottomRow = super.renderBottomBorder(width, hiddenLineCount);
     return this.bottomRow;
   }
 }
@@ -1059,7 +1039,10 @@ function buildPanel(
             ...(data.sessionName ? [value(data.repoName)] : []),
           ],
           model: () => data.modelId ? [
-            value("Model  ") + theme.fg("text", data.modelId),
+            value("Model  ") + theme.fg("text", data.modelId)
+            + (data.thinkingLevel && data.thinkingLevel !== "off"
+              ? theme.fg("dim", " · ") + theme.fg("accent", data.thinkingLevel)
+              : ""),
           ] : [],
           context: () => [
             heading("Context"),
@@ -2546,7 +2529,7 @@ export default function pengusShell(pi: ExtensionAPI): void {
     ctx.ui.setEditorComponent((tui, editorTheme, keybindings) => boxedEditor(
       editorBase !== undefined
         ? editorBase(tui, editorTheme, keybindings)
-        : new ShellEditor(tui, editorTheme, keybindings, () => snapshot, () => liveTheme ?? ctx.ui.theme),
+        : new ShellEditor(tui, editorTheme, keybindings),
       () => liveTheme ?? ctx.ui.theme,
       () => shellConfig.bubbleTintRatio,
     ));
