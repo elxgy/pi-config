@@ -35,6 +35,7 @@ Requirements: Linux/macOS, Node.js ≥ 22 with npm, `git`.
 | `~/.pi/agent/pengus-shell.json` | chrome config: `panelWidth`, `minWidthForPanel` (keeps at least 20 transcript columns plus the gutter), ordered `panelRows` / `stripSegments` with per-row on/off (`[]` = all default rows on, in default order), `bubbleTintRatio` (accent mixed into the bubble/editor fill), `panelTintRatio` (bg mixed toward the theme surface for the panel column); loaded at session_start — mid-session edits need a session replacement; missing or bad values fall back to the defaults with a notify |
 | `~/.pi/agent/skills/*` | teach / probe / learn-profile / learn-verify / learn-visual (one-to-one tutoring skills) |
 | `~/.config/mcp/mcp.json` | context7 MCP server (no status icon) |
+| `~/.pi-lens/config.json` | Enables LSP by default. This checkout also warms TypeScript through `.pi-lens.json`. |
 | pi packages | `pi-web-access`, `pi-lens`, `pi-simplify`, `pi-mcp-adapter`, `SoL-Pi` |
 
 Re-running is safe: files are overwritten from the repo, your `auth.json` and sessions are never touched. An existing `~/.config/mcp/mcp.json` is backed up first.

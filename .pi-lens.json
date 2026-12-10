@@ -1,0 +1,5 @@
+{
+  "lsp": {
+    "warmFiles": ["agent/extensions/pengus-shell.ts"]
+  }
+}

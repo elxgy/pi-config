@@ -75,6 +75,26 @@ fi
 mkdir -p "$HOME/.config/mcp"
 cp "$TMP/repo/config/mcp.json" "$HOME/.config/mcp/mcp.json"
 
+# Persist the LSP default without overwriting other pi-lens settings.
+lens_config="${PI_LENS_CONFIG_PATH:-$HOME/.pi-lens/config.json}"
+if [ -z "${PI_LENS_CONFIG_PATH:-}" ] && [ -n "${PI_CODING_AGENT_DIR:-}" ] \
+    && [ ! -e "$lens_config" ] && [ -f "$AGENT_DIR/extensions/pi-lens.json" ]; then
+  lens_config="$AGENT_DIR/extensions/pi-lens.json"
+fi
+node --input-type=module - "$TMP/repo/config/pi-lens.json" "$lens_config" <<'JS'
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { dirname } from "node:path";
+
+const [defaultsPath, configPath] = process.argv.slice(2);
+const defaults = JSON.parse(readFileSync(defaultsPath, "utf8"));
+const settings = existsSync(configPath) ? JSON.parse(readFileSync(configPath, "utf8")) : {};
+if (settings.lsp?.enabled !== defaults.lsp.enabled) {
+  settings.lsp = { ...settings.lsp, enabled: defaults.lsp.enabled };
+  mkdirSync(dirname(configPath), { recursive: true });
+  writeFileSync(configPath, JSON.stringify(settings, null, 2) + "\n");
+}
+JS
+
 # 5. packages (same list the repo's settings.json expects)
 log "Installing pi packages (takes a minute)..."
 while IFS= read -r pkg; do
