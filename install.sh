@@ -42,7 +42,6 @@ mkdir -p "$AGENT_DIR"
 log "Installing settings, AGENTS.md, theme, extensions, skills, UI config..."
 cp "$TMP/repo/agent/settings.json" "$AGENT_DIR/settings.json"
 cp "$TMP/repo/agent/AGENTS.md" "$AGENT_DIR/AGENTS.md"
-cp "$TMP/repo/agent/open-tui.json" "$AGENT_DIR/open-tui.json"
 cp "$TMP/repo/agent/keybindings.json" "$AGENT_DIR/keybindings.json"
 mkdir -p "$AGENT_DIR/themes"
 cp -R "$TMP/repo/agent/themes/." "$AGENT_DIR/themes/"
@@ -50,7 +49,7 @@ mkdir -p "$AGENT_DIR/extensions"
 cp "$TMP/repo/agent/extensions/mdlive.ts" "$AGENT_DIR/extensions/mdlive.ts"
 cp "$TMP/repo/agent/extensions/vault.ts" "$AGENT_DIR/extensions/vault.ts"
 cp "$TMP/repo/agent/extensions/builtin-tool-renderer.ts" "$AGENT_DIR/extensions/builtin-tool-renderer.ts"
-cp "$TMP/repo/agent/extensions/dashboard.ts" "$AGENT_DIR/extensions/dashboard.ts"
+cp "$TMP/repo/agent/extensions/pengus-shell.ts" "$AGENT_DIR/extensions/pengus-shell.ts"
 # pi loads every *.ts AND *.js in extensions/ — a stale compiled copy next to
 # the source makes the loader register each tool twice ("Tool ... conflicts").
 rm -f "$AGENT_DIR/extensions"/*.js
@@ -89,6 +88,13 @@ if [ -d "$AGENT_DIR/npm/node_modules/typebox" ]; then
 elif [ ! -e "$AGENT_DIR/extensions/node_modules/typebox" ]; then
   log "Installing typebox for the mdlive/vault extensions..."
   (cd "$AGENT_DIR/extensions" && npm install --no-save typebox >/dev/null)
+fi
+
+# 5b2. pengus-shell.ts reads rpiv-todo's branch-replay helper (pure function
+#      over the session branch); symlink the installed package so it resolves
+#      from extensions/.
+if [ -d "$AGENT_DIR/npm/node_modules/@juicesharp" ]; then
+  ln -sfn "$AGENT_DIR/npm/node_modules/@juicesharp" "$AGENT_DIR/extensions/node_modules/@juicesharp"
 fi
 
 # 5c. Extensions import @earendil-works/* packages. Keep them resolvable from

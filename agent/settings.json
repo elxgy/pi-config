@@ -25,7 +25,6 @@
     "npm:pi-simplify",
     "npm:pi-mcp-adapter",
     "git:github.com/NVlabs/SoL-Pi",
-    "npm:pi-open-tui",
     "npm:pi-subagents"
   ],
   "enabledModels": [
@@ -50,7 +49,6 @@
     "{\"source\":\"npm:pi-web-access\",\"scope\":\"user\"}": "0.48.0",
     "{\"source\":\"npm:pi-lens\",\"scope\":\"user\"}": "4.6.0",
     "{\"source\":\"npm:pi-mcp-adapter\",\"scope\":\"user\"}": "7.0.1",
-    "{\"source\":\"npm:pi-open-tui\",\"scope\":\"user\"}": "0.4.10",
     "{\"source\":\"npm:pi-subagents\",\"scope\":\"user\"}": "0.84.0"
   }
 }

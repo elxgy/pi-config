@@ -1,0 +1,1702 @@
+// pengus-shell — the pi chrome: kengus background paint, a live side panel
+// (session, model + thinking, context bar, tokens, cost, git, todo/queue),
+// a slim header and a blank footer. Ports pi-open-tui's good parts: the
+// telemetry notify on agent_settled, the copy buttons, and the compact tool
+// view for NON-builtin (extension/MCP) tools — builtins stay with
+// builtin-tool-renderer.ts.
+//
+// Layout surgery: the core fullscreen layout root (VStack [transcript, dock])
+// is wrapped in an HStack with a fixed-width panel column. Mode switches reset
+// the root without re-running factories, so the wrap is re-asserted on a timer
+// (setHeader re-invokes the factory with the live tui); inside tmux the OSC 11
+// paint needs the DCS passthrough wrapper.
+
+import type {
+	AgentSettledEvent,
+	AgentStartEvent,
+	ExtensionAPI,
+	ExtensionContext,
+	MessageEndEvent,
+	MessageStartEvent,
+	MessageUpdateEvent,
+	ReadonlyFooterDataProvider,
+	Theme,
+	ThemeBg,
+	ThemeColor,
+	ToolExecutionStartEvent,
+	ToolRenderers,
+	TurnEndEvent,
+	TurnStartEvent,
+} from "@earendil-works/pi-coding-agent";
+import { copyToClipboard, UserMessageComponent } from "@earendil-works/pi-coding-agent";
+import type { MarkdownTransformContext } from "@earendil-works/pi-coding-agent";
+import type { AssistantMessage, Usage } from "@earendil-works/pi-ai";
+import { replayFromBranch } from "@juicesharp/rpiv-todo/state/replay.ts";
+import {
+	Box,
+	compositeTuiLine,
+	getCapabilities,
+	getImageDimensions,
+	HStack,
+	imageFallback,
+	Markdown,
+	Marked,
+	Spacer,
+	stripTerminalSequences,
+	Text,
+	truncateToWidth,
+	TuiAltScreen,
+	visibleWidth,
+	wrapTextWithAnsi,
+	type Component,
+	type MarkdownTheme,
+	type Token,
+	type TUI,
+	type TuiMouseEvent,
+	type TuiMouseEventResult,
+} from "@earendil-works/pi-tui";
+import { execFileSync } from "node:child_process";
+import { randomUUID } from "node:crypto";
+import { homedir } from "node:os";
+import { basename, isAbsolute, relative, sep } from "node:path";
+
+const BG = "#16161D"; // kengus bg
+const PANEL_WIDTH = 30;
+const MIN_WIDTH_FOR_PANEL = 90;
+const REASSERT_MS = 1500;
+// The layout slices the panel to the frame, so a full-height column renders
+// content plus filler rows on every line.
+const PANEL_FILLER_LINES = 80;
+const LABEL_WIDTH = 7;
+const BAR_WIDTH = 10;
+
+// Nerd Font glyphs (open-tui "nerd" icon mode).
+const GLYPHS = {
+	done: "\u{F00C}",
+	input: "\u{F093}",
+	output: "\u{F019}",
+	cost: "\u{F155}",
+	speed: "\u{F04C5}",
+	latency: "\u{F252}",
+	stall: "\u{F071}",
+	toolCall: "●",
+	toolResult: "└",
+};
+
+// ---------------------------------------------------------------- chrome plumbing
+
+type ViewportTui = TUI & {
+	setLayoutRoot(component: Component | undefined): void;
+	getMountedRoots(): readonly Component[];
+};
+
+function isViewportTui(tui: TUI): tui is ViewportTui {
+	const vt = tui as ViewportTui;
+	return typeof vt.setLayoutRoot === "function" && typeof vt.getMountedRoots === "function";
+}
+
+// Inside tmux a raw OSC 11 is swallowed; the DCS-wrapped form reaches ghostty
+// when the tmux server has `allow-passthrough on`.
+function escapeSequence(sequence: string): string {
+	return process.env.TMUX ? `\x1bPtmux;\x1b${sequence}\x1b\\` : `\x1b${sequence}`;
+}
+
+// ---------------------------------------------------------------- git
+
+type GitInfo = {
+	branch: string | null;
+	staged: number;
+	modified: number;
+	untracked: number;
+	ahead: number | null;
+	behind: number | null;
+};
+
+function git(cwd: string, ...args: string[]): string | null {
+	try {
+		return execFileSync("git", ["-C", cwd, ...args], {
+			encoding: "utf8",
+			stdio: ["ignore", "pipe", "ignore"],
+		}).trim();
+	} catch {
+		return null;
+	}
+}
+
+// null outside a repo; "status --porcelain -b" carries branch tracking info.
+function gitInfo(cwd: string): GitInfo | null {
+	const status = git(cwd, "status", "--porcelain", "-b");
+	if (status === null) return null;
+	const branch = git(cwd, "symbolic-ref", "--short", "HEAD");
+	const detachedSha =
+		branch === null ? git(cwd, "rev-parse", "--short", "HEAD") : null;
+	const info: GitInfo = {
+		branch: branch ?? (detachedSha === null ? null : `@${detachedSha}`),
+		staged: 0,
+		modified: 0,
+		untracked: 0,
+		ahead: null,
+		behind: null,
+	};
+	for (const line of status.split("\n")) {
+		if (line.startsWith("## ")) {
+			const ahead = line.match(/ahead (\d+)/);
+			const behind = line.match(/behind (\d+)/);
+			info.ahead = ahead === null ? null : Number(ahead[1]);
+			info.behind = behind === null ? null : Number(behind[1]);
+		} else if (line.startsWith("?? ")) {
+			info.untracked += 1;
+		} else if (line.length >= 2) {
+			if (line[0] !== " " && line[0] !== "?") info.staged += 1;
+			if (line[1] !== " ") info.modified += 1;
+		}
+	}
+	return info;
+}
+
+// ---------------------------------------------------------------- snapshot
+
+type Totals = {
+	input: number;
+	output: number;
+	cacheRead: number;
+	cacheWrite: number;
+	totalTokens: number;
+	cost: number;
+};
+
+type TodoCounts = {
+	pending: number;
+	inProgress: number;
+	completed: number;
+};
+
+type PanelData = {
+	sessionName: string | undefined;
+	repoName: string;
+	modelId: string | undefined;
+	thinkingLevel: string | undefined;
+	contextTokens: number | null;
+	contextWindow: number;
+	contextPercent: number | null;
+	totals: Totals;
+	git: GitInfo | null;
+	todo: TodoCounts | null;
+	queue: string[];
+};
+
+function fmtTokens(n: number): string {
+	if (n < 1000) return `${n}`;
+	if (n < 1_000_000) return `${(n / 1000).toFixed(1)}k`;
+	return `${(n / 1_000_000).toFixed(1)}M`;
+}
+
+function fmtCost(n: number): string {
+	return `$${n.toFixed(n < 1 ? 4 : 2)}`;
+}
+
+// rpiv-todo keeps its live state in a module singleton, but replays it purely
+// from the session branch — so the counts are readable from any ctx.
+function todoCounts(ctx: ExtensionContext): TodoCounts | null {
+	try {
+		const state = replayFromBranch(ctx);
+		const visible = state.tasks.filter((task) => task.status !== "deleted");
+		return {
+			pending: visible.filter((task) => task.status === "pending").length,
+			inProgress: visible.filter((task) => task.status === "in_progress").length,
+			completed: visible.filter((task) => task.status === "completed").length,
+		};
+	} catch {
+		return null;
+	}
+}
+
+function queueTexts(
+	footerData: ReadonlyFooterDataProvider | undefined,
+	ctx: ExtensionContext,
+): string[] {
+	const texts: string[] = [];
+	if (footerData !== undefined) {
+		for (const text of footerData.getExtensionStatuses().values()) {
+			const clean = text.trim();
+			if (clean) texts.push(clean);
+		}
+	}
+	if (ctx.hasPendingMessages()) texts.push("messages queued");
+	return texts;
+}
+
+function buildSnapshot(
+	ctx: ExtensionContext,
+	footerData: ReadonlyFooterDataProvider | undefined,
+): PanelData {
+	const sm = ctx.sessionManager;
+	const totals: Totals = {
+		input: 0,
+		output: 0,
+		cacheRead: 0,
+		cacheWrite: 0,
+		totalTokens: 0,
+		cost: 0,
+	};
+	for (const entry of sm.getBranch()) {
+		let entryUsage: Usage | undefined;
+		if (entry.type === "message" && entry.message.role === "assistant") {
+			entryUsage = (entry.message as AssistantMessage).usage;
+		} else if (entry.type === "usage") {
+			entryUsage = entry.usage;
+		}
+		if (entryUsage === undefined) continue;
+		totals.input += entryUsage.input;
+		totals.output += entryUsage.output;
+		totals.cacheRead += entryUsage.cacheRead;
+		totals.cacheWrite += entryUsage.cacheWrite;
+		totals.totalTokens += entryUsage.totalTokens;
+		totals.cost += entryUsage.cost.total;
+	}
+	const usage = ctx.getContextUsage();
+	return {
+		sessionName: sm.getSessionName(),
+		repoName: basename(ctx.cwd),
+		modelId: ctx.model?.id,
+		thinkingLevel: ctx.thinkingLevel,
+		contextTokens: usage?.tokens ?? null,
+		contextWindow: usage?.contextWindow ?? ctx.model?.contextWindow ?? 0,
+		contextPercent: usage?.percent ?? null,
+		totals,
+		git: gitInfo(ctx.cwd),
+		todo: todoCounts(ctx),
+		queue: queueTexts(footerData, ctx),
+	};
+}
+
+// ---------------------------------------------------------------- header & panel
+
+function buildHeader(theme: Theme, getData: () => PanelData | undefined): Component {
+	return {
+		render(width: number): string[] {
+			const data = getData();
+			const name = data?.sessionName ?? data?.repoName ?? basename(process.cwd());
+			const left = ` ${theme.fg("accent", theme.bold("π"))} ${theme.fg("text", name)} ${theme.fg("dim", "· pengus-shell")}`;
+			return [truncateToWidth(left, width)];
+		},
+		invalidate() {},
+	};
+}
+
+// The built-in footer repeats cwd/tokens/context/git — all of it lives in the
+// panel now, so the footer slot stays silent.
+function blankFooter(): Component & { dispose?(): void } {
+	return { render: () => [""], invalidate() {}, dispose() {} };
+}
+
+function contextBar(data: PanelData, theme: Theme): string {
+	if (data.contextTokens === null || data.contextWindow <= 0) {
+		const window = data.contextWindow > 0 ? fmtTokens(data.contextWindow) : "?";
+		return theme.fg("dim", data.contextTokens === null ? `— / ${window}` : `${fmtTokens(data.contextTokens)} / ${window}`);
+	}
+	const percent = data.contextPercent ?? (data.contextTokens / data.contextWindow) * 100;
+	const clamped = Math.max(0, Math.min(100, percent));
+	const filled = Math.round((clamped / 100) * BAR_WIDTH);
+	let color: ThemeColor = "success";
+	if (clamped >= 70) color = "warning";
+	if (clamped >= 90) color = "error";
+	const bar =
+		theme.fg(color, "█".repeat(filled)) +
+		theme.fg("dim", "░".repeat(BAR_WIDTH - filled));
+	return `${bar} ${theme.fg(color, `${Math.round(clamped)}%`)}`;
+}
+
+function gitText(gitInfoData: GitInfo | null, theme: Theme): string {
+	if (gitInfoData === null) return theme.fg("dim", "—");
+	const parts: string[] = [
+		gitInfoData.branch === null
+			? theme.fg("dim", "(detached)")
+			: theme.fg("accent", gitInfoData.branch),
+	];
+	const dirty = gitInfoData.staged + gitInfoData.modified + gitInfoData.untracked;
+	if (dirty > 0) parts.push(theme.fg("warning", `*${dirty}`));
+	if (gitInfoData.ahead !== null || gitInfoData.behind !== null) {
+		parts.push(theme.fg("muted", `↑${gitInfoData.ahead ?? 0}↓${gitInfoData.behind ?? 0}`));
+	}
+	return parts.join(theme.fg("dim", " "));
+}
+
+function todoText(todo: TodoCounts | null, theme: Theme): string {
+	if (todo === null) return theme.fg("dim", "—");
+	const parts: string[] = [];
+	if (todo.pending > 0) parts.push(`${todo.pending} open`);
+	if (todo.inProgress > 0) parts.push(`${todo.inProgress} active`);
+	if (todo.completed > 0) parts.push(`${todo.completed} done`);
+	return parts.length === 0 ? theme.fg("dim", "none") : theme.fg("text", parts.join(" · "));
+}
+
+function buildPanel(
+	getTheme: () => Theme | undefined,
+	getData: () => PanelData | undefined,
+): Component {
+	return {
+		render(width: number): string[] {
+			const theme = getTheme();
+			if (theme === undefined) return [];
+			const border = theme.fg("dim", "┃");
+			const data = getData();
+			// Border column + one space + label + one space; the rest is the value.
+			const valueWidth = Math.max(0, width - 2 - LABEL_WIDTH - 1);
+			const row = (label: string, value: string): string =>
+				`${border} ${theme.fg("dim", label.padEnd(LABEL_WIDTH).slice(0, LABEL_WIDTH))} ${value}`;
+			const lines: string[] = [];
+			if (data !== undefined) {
+				const clip = (text: string): string => truncateToWidth(text, valueWidth);
+				lines.push(row("SESSION", clip(theme.fg("accent", data.sessionName ?? data.repoName))));
+				let model: string;
+				if (data.modelId === undefined) {
+					model = theme.fg("dim", "—");
+				} else {
+					const thinking = data.thinkingLevel === undefined
+						? ""
+						: theme.fg("muted", ` · ${data.thinkingLevel}`);
+					model = theme.fg("text", data.modelId) + thinking;
+				}
+				lines.push(row("MODEL", clip(model)));
+				lines.push(row("CONTEXT", clip(contextBar(data, theme))));
+				lines.push(row("TOKENS", clip(`in ${fmtTokens(data.totals.input)} · out ${fmtTokens(data.totals.output)}`)));
+				lines.push(row("COST", clip(`${fmtCost(data.totals.cost)} · ${fmtTokens(data.totals.totalTokens)} tok`)));
+				lines.push(row("GIT", clip(gitText(data.git, theme))));
+				lines.push(row("TODO", clip(todoText(data.todo, theme))));
+				lines.push(row("QUEUE", data.queue.length === 0
+					? theme.fg("dim", "—")
+					: clip(theme.fg("text", data.queue.join(" · ")))));
+			}
+			const filler = `${border} ${" ".repeat(Math.max(0, width - 2))}`;
+			while (lines.length < PANEL_FILLER_LINES) lines.push(filler);
+			return lines.map((line) => truncateToWidth(line, width));
+		},
+		invalidate() {},
+	};
+}
+
+// ---------------------------------------------------------------- telemetry
+
+type TelemetryEvent =
+	| AgentStartEvent
+	| AgentSettledEvent
+	| TurnStartEvent
+	| MessageStartEvent
+	| MessageUpdateEvent
+	| MessageEndEvent
+	| ToolExecutionStartEvent
+	| TurnEndEvent;
+type AgentMessage = MessageStartEvent["message"];
+type AssistantMessageOfAgent = Extract<AgentMessage, { role: "assistant" }>;
+
+const STALL_THRESHOLD_MS = 1000;
+
+interface MessageTiming {
+	lastUpdateMs: number;
+	firstOutputMs: number | null;
+	inStall: boolean;
+}
+
+interface TurnTiming {
+	startMs: number;
+	firstTokenMs: number | null;
+	currentMessage: MessageTiming | null;
+	messages: AssistantMessageOfAgent[];
+	generationMs: number;
+	stallMs: number;
+	stallCount: number;
+}
+
+interface TurnTelemetry {
+	tps: number | null;
+	ttftMs: number;
+	totalMs: number;
+	inputTokens: number;
+	outputTokens: number;
+	cacheReadTokens: number;
+	stallMs: number;
+	stallCount: number;
+	rateUsdPerMTokens: number | null;
+	generationMs: number;
+	totalTokens: number;
+	costUsd: number;
+	measurementMs: number | null;
+}
+
+function isAssistantMessage(message: AgentMessage): message is AssistantMessageOfAgent {
+	return message.role === "assistant";
+}
+
+function round(value: number, decimals: number): number {
+	const factor = 10 ** decimals;
+	return Math.round(value * factor) / factor;
+}
+
+function finiteOrZero(value: unknown): number {
+	return typeof value === "number" && Number.isFinite(value) ? value : 0;
+}
+
+function formatInputBreakdown(uncached: number, cacheRead: number): string {
+	const total = fmtTokens(uncached + cacheRead);
+	return cacheRead > 0
+		? `${total} (U ${fmtTokens(uncached)} + R ${fmtTokens(cacheRead)})`
+		: total;
+}
+
+function formatDuration(ms: number): string {
+	const totalSeconds = Math.max(0, Math.floor(ms / 1000));
+	if (totalSeconds < 60) return `${totalSeconds}s`;
+	const s = totalSeconds % 60;
+	const totalMinutes = Math.floor(totalSeconds / 60);
+	if (totalMinutes < 60) return `${totalMinutes}m ${s}s`;
+	const m = totalMinutes % 60;
+	const h = Math.floor(totalMinutes / 60);
+	return `${h}h ${m}m ${s}s`;
+}
+
+function formatTurnDuration(ms: number): string {
+	return ms < 60_000 ? `${(ms / 1000).toFixed(1)}s` : formatDuration(ms);
+}
+
+class TurnTelemetryTracker {
+	private readonly now: () => number;
+	private turn: TurnTiming | undefined;
+	private agentStartMs: number | null = null;
+	private agentTurns: TurnTelemetry[] = [];
+
+	constructor(now: () => number = () => performance.now()) {
+		this.now = now;
+	}
+
+	handle(event: TelemetryEvent): TurnTelemetry | undefined {
+		switch (event.type) {
+			case "agent_start":
+				if (this.agentStartMs === null) {
+					this.agentStartMs = this.now();
+					this.agentTurns = [];
+				}
+				return;
+			case "agent_settled":
+				return this.endAgent();
+			case "turn_start":
+				this.startTurn();
+				return;
+			case "message_start":
+				this.startMessage(event.message);
+				return;
+			case "message_update":
+				this.updateMessage(event);
+				return;
+			case "message_end":
+				this.endMessage(event.message);
+				return;
+			case "tool_execution_start":
+				return;
+			case "turn_end":
+				return this.endTurnAndCollect();
+			default:
+				return;
+		}
+	}
+
+	private startTurn(): void {
+		this.turn = {
+			startMs: this.now(),
+			firstTokenMs: null,
+			currentMessage: null,
+			messages: [],
+			generationMs: 0,
+			stallMs: 0,
+			stallCount: 0,
+		};
+	}
+
+	private startMessage(message: AgentMessage): void {
+		if (!this.turn || !isAssistantMessage(message)) return;
+		const now = this.now();
+		this.turn.currentMessage = {
+			lastUpdateMs: now,
+			firstOutputMs: null,
+			inStall: false,
+		};
+	}
+
+	private updateMessage(event: MessageUpdateEvent): void {
+		const turn = this.turn;
+		const current = turn?.currentMessage;
+		const streamEvent = event.assistantMessageEvent;
+		if (
+			streamEvent.type !== "text_delta" &&
+			streamEvent.type !== "thinking_delta" &&
+			streamEvent.type !== "toolcall_delta"
+		) return;
+		if (streamEvent.delta.length === 0) return;
+		if (!turn || !current || !isAssistantMessage(event.message)) return;
+
+		const now = this.now();
+		if (current.firstOutputMs === null) {
+			current.firstOutputMs = now;
+			turn.firstTokenMs ??= now;
+			current.lastUpdateMs = now;
+			return;
+		}
+
+		const gap = now - current.lastUpdateMs;
+		if (gap >= STALL_THRESHOLD_MS) {
+			if (!current.inStall) turn.stallCount++;
+			current.inStall = true;
+			turn.stallMs += gap;
+		} else {
+			current.inStall = false;
+		}
+		current.lastUpdateMs = now;
+	}
+
+	private endMessage(message: AgentMessage): void {
+		const turn = this.turn;
+		if (!turn || !isAssistantMessage(message)) return;
+
+		const current = turn.currentMessage;
+		if (current) {
+			const endMs = this.now();
+			turn.generationMs = endMs - turn.startMs;
+			if (current.firstOutputMs === null && finiteOrZero(message.usage?.output) > 0) {
+				turn.firstTokenMs ??= endMs;
+			}
+			turn.currentMessage = null;
+		}
+		turn.messages.push(message);
+	}
+
+	private endTurnAndCollect(): TurnTelemetry | undefined {
+		const telemetry = this.endTurn();
+		if (telemetry && this.agentStartMs !== null) this.agentTurns.push(telemetry);
+		return telemetry;
+	}
+
+	private endTurn(): TurnTelemetry | undefined {
+		const turn = this.turn;
+		this.turn = undefined;
+		if (!turn || turn.firstTokenMs === null || turn.messages.length === 0) return;
+
+		const endMs = this.now();
+		let inputTokens = 0;
+		let outputTokens = 0;
+		let cacheReadTokens = 0;
+		let totalTokens = 0;
+		let costUsd = 0;
+		for (const message of turn.messages) {
+			// match /session's "uncached" total: cacheWrite is fresh, near-full-price
+			// content; only cacheRead is discounted repeat content.
+			inputTokens += finiteOrZero(message.usage?.input) + finiteOrZero(message.usage?.cacheWrite);
+			outputTokens += finiteOrZero(message.usage?.output);
+			cacheReadTokens += finiteOrZero(message.usage?.cacheRead);
+			totalTokens += finiteOrZero(message.usage?.totalTokens);
+			costUsd += finiteOrZero(message.usage?.cost?.total);
+		}
+
+		const measurementMs = outputTokens > 0 && turn.generationMs > 0 ? turn.generationMs : null;
+		const tps = measurementMs === null
+			? null
+			: round(outputTokens / (measurementMs / 1000), 1);
+		const validCost = Number.isFinite(costUsd) && costUsd > 0;
+		const validTokens = Number.isFinite(totalTokens) && totalTokens > 0;
+		return {
+			tps,
+			ttftMs: turn.firstTokenMs - turn.startMs,
+			totalMs: endMs - turn.startMs,
+			inputTokens,
+			outputTokens,
+			cacheReadTokens,
+			stallMs: turn.stallMs,
+			stallCount: turn.stallCount,
+			rateUsdPerMTokens: validCost && validTokens
+				? round(costUsd / (totalTokens / 1_000_000), 2)
+				: null,
+			generationMs: turn.generationMs,
+			totalTokens,
+			costUsd: validCost ? costUsd : 0,
+			measurementMs,
+		};
+	}
+
+	private endAgent(): TurnTelemetry | undefined {
+		const startMs = this.agentStartMs;
+		const turns = this.agentTurns;
+		this.agentStartMs = null;
+		this.agentTurns = [];
+		if (startMs === null || turns.length === 0) return;
+		const firstTurn = turns[0];
+		if (firstTurn === undefined) return;
+
+		const outputTokens = turns.reduce((sum, turn) => sum + turn.outputTokens, 0);
+		const inputTokens = turns.reduce((sum, turn) => sum + turn.inputTokens, 0);
+		const cacheReadTokens = turns.reduce((sum, turn) => sum + turn.cacheReadTokens, 0);
+		const totalTokens = turns.reduce((sum, turn) => sum + turn.totalTokens, 0);
+		const costUsd = turns.reduce((sum, turn) => sum + turn.costUsd, 0);
+		const stallMs = turns.reduce((sum, turn) => sum + turn.stallMs, 0);
+		const stallCount = turns.reduce((sum, turn) => sum + turn.stallCount, 0);
+		const generationMs = turns.reduce((sum, turn) => sum + turn.generationMs, 0);
+		const measurementMs = outputTokens > 0 && generationMs > 0 ? generationMs : null;
+		const tps = measurementMs === null
+			? null
+			: round(outputTokens / (measurementMs / 1000), 1);
+		const validRate = costUsd > 0 && totalTokens > 0;
+		return {
+			tps,
+			ttftMs: firstTurn.ttftMs,
+			totalMs: this.now() - startMs,
+			inputTokens,
+			outputTokens,
+			cacheReadTokens,
+			stallMs,
+			stallCount,
+			rateUsdPerMTokens: validRate ? round(costUsd / (totalTokens / 1_000_000), 2) : null,
+			generationMs,
+			totalTokens,
+			costUsd,
+			measurementMs,
+		};
+	}
+}
+
+function formatTurnTelemetry(telemetry: TurnTelemetry, theme: Theme): string {
+	const parts: string[] = [];
+	const tpsValue = telemetry.tps === null ? "—" : `${telemetry.tps.toFixed(1)} tok/s`;
+	parts.push(theme.fg(telemetry.tps === null ? "muted" : "accent", `${GLYPHS.speed} TPS ${tpsValue}`));
+	parts.push(theme.fg("text", `${GLYPHS.latency} TTFT ${formatTurnDuration(telemetry.ttftMs)}`));
+	parts.push(theme.fg("success", `${GLYPHS.done} ${formatTurnDuration(telemetry.totalMs)}`));
+	parts.push(theme.fg("accent", `${GLYPHS.input} ${formatInputBreakdown(telemetry.inputTokens, telemetry.cacheReadTokens)}`));
+	parts.push(theme.fg("success", `${GLYPHS.output} ${fmtTokens(telemetry.outputTokens)}`));
+	if (telemetry.stallMs > 0) {
+		parts.push(theme.fg("warning", `${GLYPHS.stall} stall ${telemetry.stallCount}x / ${formatTurnDuration(telemetry.stallMs)}`));
+	}
+	if (telemetry.rateUsdPerMTokens !== null) {
+		parts.push(theme.fg("warning", `${GLYPHS.cost} $${telemetry.rateUsdPerMTokens.toFixed(2)}/M`));
+	}
+	return parts.join(` ${theme.fg("dim", "|")} `);
+}
+
+// ---------------------------------------------------------------- copy buttons
+// Ported from pi-open-tui (editor support dropped — this shell has no editor
+// extension): rounded frames with a [Copy] label around assistant code blocks,
+// and a [Copy] button on user message bubbles.
+
+const LABEL = "[Copy]";
+// Below this width a frame plus label would crowd the code, so Pi's plain fences are kept.
+const MIN_FRAME_WIDTH = 8;
+// Zero-width APC sequence: survives wrapping and padding, and marks the label column before we strip it.
+const MARKER_PREFIX = "\x1b_pengus-shell:cb:";
+const PATCH_KEY = Symbol.for("pengus-shell.copy-buttons");
+// Pi only synthesizes `click` for a zero-movement release, so allow a little jitter.
+const RELEASE_TOLERANCE = 2;
+
+interface CopyRegion {
+	row: number;
+	col: number;
+	width: number;
+	text: string;
+}
+
+interface Press {
+	owner: CopyOwner;
+	region: CopyRegion;
+	x: number;
+	y: number;
+	onCopy: (text: string, event: TuiMouseEvent) => void;
+}
+
+// Identity token for a copy region: only reference equality matters, but the
+// two owners are the only components that ever record regions.
+type CopyOwner = MarkdownInternals | UserMessageInternals;
+
+interface RawMouseEvent {
+	button: number;
+	x: number;
+	y: number;
+	release: boolean;
+}
+
+interface AltScreenInternals {
+	children: TUI["children"];
+	handleMouseEvent(event: RawMouseEvent): void;
+	createMouseEvent(type: TuiMouseEvent["type"], button: number, x: number, y: number): TuiMouseEvent;
+	hasOverlay(): boolean;
+	resetTextSelection(): void;
+	requestRender(): void;
+}
+
+// Pi's private fields; checked at runtime because they can change between releases.
+interface MarkdownInternals {
+	text?: unknown;
+	theme: MarkdownTheme;
+	/** pi-tui's per-block highlight cache, set only while `renderBlock` runs; shared with Pi's own code blocks. */
+	blockHighlightedCode?: unknown;
+	invalidate(): void;
+	render(width: number): readonly string[];
+	renderToken(token: Token, width: number, nextTokenType?: string, styleContext?: unknown): string[];
+	handleMouse?(event: TuiMouseEvent): TuiMouseEventResult | undefined;
+}
+interface UserMessageInternals {
+	text?: unknown;
+	outputPad?: unknown;
+	render(width: number): readonly string[];
+	handleMouse?(event: TuiMouseEvent): TuiMouseEventResult | undefined;
+}
+
+interface MarkdownState {
+	active: boolean;
+	policy?: { frame: boolean; label: boolean };
+	source?: readonly string[];
+	lines?: readonly string[];
+	regions: CopyRegion[];
+	descriptors: Map<number, { text: string; label: boolean }>;
+	nextId: number;
+}
+
+/** Set by our Markdown transformer while a transcript Markdown renders. */
+let renderScope: { owner: MarkdownInternals; state: MarkdownState; active: boolean; frame: boolean; label: boolean } | undefined;
+let press: Press | undefined;
+const regionTargets = new WeakMap<CopyRegion, string>();
+
+// pi-tui handles the common ANSI/OSC/APC forms. Keep a generic CSI pass for
+// valid sequences whose final byte is outside its intentionally narrow set.
+const CSI_SEQUENCE = /(?:\x1b\[|\x9b)[0-?]*[ -/]*[@-~]/g;
+
+function stripAnsi(text: string): string {
+	// Remove CSI first so pi-tui's parser cannot mistake an unsupported CSI
+	// final byte for part of a later sequence and swallow intervening text.
+	return stripTerminalSequences(text.replace(CSI_SEQUENCE, ""));
+}
+
+/**
+ * Pi calls the transform before consulting its native block cache, so policy changes can invalidate it in this pass.
+ * Thinking blocks keep Pi's fences. Streaming replies get the frame but no label: it would copy unfinished code.
+ */
+function markCopyScope(markdown: string, context: MarkdownTransformContext): string {
+	if (renderScope) {
+		renderScope.frame = renderScope.active && context.messageType !== "assistant-thinking";
+		renderScope.label = renderScope.frame && !context.isStreaming;
+		const previous = renderScope.state.policy;
+		if (previous && (previous.frame !== renderScope.frame || previous.label !== renderScope.label)) {
+			renderScope.owner.invalidate();
+		}
+		renderScope.state.policy = { frame: renderScope.frame, label: renderScope.label };
+	}
+	return markdown;
+}
+
+/**
+ * Rounded frame with the language and the label in the top border:
+ * `╭─ ts ───── [Copy] ╮`. It replaces the two fence rows, so the block keeps its height.
+ */
+function renderFramedCode(
+	theme: MarkdownTheme,
+	code: string,
+	lang: string | undefined,
+	width: number,
+	label: string | undefined,
+	border: (text: string) => string = theme.codeBlockBorder,
+	marker = "",
+	highlightCache?: Map<string, string[]>,
+): string[] {
+	const inner = width - 4;
+	// Reuse pi-tui's per-block highlighting across width changes and block reordering.
+	// invalidate() discards the block cache so theme changes are highlighted again.
+	let highlighted: string[];
+	if (theme.highlightCode) {
+		const cacheKey = `${lang ?? ""}\0${code}`;
+		const cached = highlightCache?.get(cacheKey);
+		if (Array.isArray(cached) && cached.every((line): line is string => typeof line === "string")) {
+			highlighted = cached;
+		} else {
+			highlighted = theme.highlightCode(code, lang);
+			if (cached === undefined) highlightCache?.set(cacheKey, highlighted);
+		}
+	} else {
+		highlighted = code.split("\n").map((line) => theme.codeBlock(line));
+	}
+	const rows = highlighted.flatMap((line) => {
+		const wrapped = wrapTextWithAnsi(line, inner);
+		return wrapped.length > 0 ? wrapped : [""];
+	});
+	const suffix = label === undefined ? "" : ` ${LABEL} `;
+	const name = truncateToWidth(lang?.trim().split(/\s+/, 1)[0] || "code", Math.max(1, width - 6 - visibleWidth(suffix)), "…");
+	const prefix = `╭─ ${name} `;
+	const widest = Math.max(0, ...rows.map((row) => visibleWidth(row)));
+	const frameWidth = Math.min(width, Math.max(widest + 4, visibleWidth(prefix) + 3 + visibleWidth(suffix) + 1));
+	const fill = Math.max(0, frameWidth - visibleWidth(prefix) - visibleWidth(suffix) - 1);
+	const top = (label === undefined ? marker : "") + border("╭─ ") + theme.codeBlockBorder(`${name} `) + border("─".repeat(fill))
+		+ (label === undefined ? "" : ` ${marker}${label} `) + border("╮");
+	const body = rows.map((row) => border("│ ") + row + " ".repeat(Math.max(0, frameWidth - 4 - visibleWidth(row))) + border(" │"));
+	return [top, ...body, border(`╰${"─".repeat(frameWidth - 2)}╯`)];
+}
+
+/** Hit-test press/drag/release on recorded regions. Anything else returns undefined so Pi keeps its selection. */
+function handleCopyMouse(
+	owner: CopyOwner,
+	regions: readonly CopyRegion[],
+	event: TuiMouseEvent,
+	onCopy: (text: string, event: TuiMouseEvent) => void,
+): TuiMouseEventResult | undefined {
+	if (event.type === "press") {
+		if (press?.owner === owner) press = undefined;
+		if (event.button !== "left" || event.shift || event.alt || event.ctrl) return undefined;
+		const region = regions.find((r) => event.y === r.row && event.x >= r.col && event.x < r.col + r.width);
+		if (region) press = { owner, region, x: event.screenX, y: event.screenY, onCopy };
+		return undefined;
+	}
+	if (press?.owner !== owner || (event.type !== "drag" && event.type !== "release")) return undefined;
+	const pending = press;
+	const nearby = event.screenY === pending.y && Math.abs(event.screenX - pending.x) <= RELEASE_TOLERANCE;
+	const primary = event.button === "left" || (event.type === "release" && event.button === "none");
+	if (!nearby || !primary || event.shift || event.alt || event.ctrl) {
+		press = undefined;
+		return undefined;
+	}
+	if (event.type === "drag") return undefined;
+	press = undefined;
+	pending.onCopy(pending.region.text, event);
+	return { handled: true, render: false };
+}
+
+/** Cancel a held click when rendering moves, removes, or changes its copy target. */
+function cancelStalePress(owner: CopyOwner, regions: readonly CopyRegion[]): void {
+	if (press?.owner !== owner) return;
+	const previous = press.region;
+	if (!regions.some((region) => region.row === previous.row && region.col === previous.col
+		&& region.width === previous.width && region.text === previous.text
+		&& regionTargets.get(region) === regionTargets.get(previous))) {
+		press = undefined;
+	}
+}
+
+/**
+ * Markdown.render normalizes tabs to three spaces before lexing, so token text loses them.
+ * Match the normalized tokens back to source lines: lexing raw lists would expand their tabs first.
+ */
+function restoreTabs(source: string, ordinal: number, rendered: string): string {
+	if (!source.includes("\t")) return rendered;
+	const sourceLines = source.replace(/\r\n?/g, "\n").split("\n");
+	const normalized = sourceLines.map((line) => line.replace(/\t/g, "   "));
+	const blocks: { raw: string; text: string }[] = [];
+	const parser = new Marked();
+	parser.walkTokens(parser.lexer(normalized.join("\n")), (token) => {
+		if (token.type === "code") blocks.push({ raw: token.raw, text: token.text });
+	});
+	const block = blocks[ordinal];
+	if (!block || block.text !== rendered || rendered === "") return rendered;
+	const rawLines = block.raw.replace(/\n+$/, "").split("\n");
+	let marker = "\ue000";
+	while (source.includes(marker)) marker += "\ue000";
+	const expected = rendered.split("\n");
+	expected[0] += marker;
+	for (let start = 0; start < sourceLines.length; start++) {
+		// List/quote parsing removes container prefixes, but leaves the code's raw line suffixes intact.
+		if (!rawLines.every((raw, offset) => normalized[start + offset]?.endsWith(raw))) continue;
+		const body = start + (/^ {0,3}(?:`{3,}|~{3,})/.test(block.raw) ? 1 : 0);
+		const probe = [...normalized];
+		probe[body] += marker;
+		let index = 0;
+		let matched = false;
+		// Confirm the source row belongs to this token, not identical code in HTML or an earlier block.
+		parser.walkTokens(parser.lexer(probe.join("\n")), (token) => {
+			if (token.type === "code" && index++ === ordinal) matched = token.text === expected.join("\n");
+		});
+		if (!matched) continue;
+		const restored = rendered.split("\n").map((text, offset) => {
+			const line = sourceLines[body + offset];
+			const expanded = normalized[body + offset];
+			if (line === undefined || !expanded?.endsWith(text)) return text;
+			const skip = expanded.length - text.length;
+			let column = 0;
+			for (let char = 0; char < line.length; char++) {
+				if (column === skip) return line.slice(char);
+				column += line[char] === "\t" ? 3 : 1;
+				if (column > skip) return " ".repeat(column - skip) + line.slice(char + 1);
+			}
+			return "";
+		}).join("\n");
+		return restored.replace(/\t/g, "   ") === rendered ? restored : rendered;
+	}
+	return rendered;
+}
+
+function patch<T extends object, K extends keyof T>(target: T, key: K, value: T[K]): () => void {
+	const had = Object.prototype.hasOwnProperty.call(target, key);
+	const original = target[key];
+	target[key] = value;
+	return () => {
+		// Another extension may have wrapped ours; leave its wrapper in place then.
+		if (target[key] !== value) return;
+		if (had) target[key] = original;
+		else Reflect.deleteProperty(target, key);
+	};
+}
+
+function installCopyButtons(options: {
+	getTui: () => TUI | undefined;
+	getTheme: () => Theme;
+	isEnabled: () => boolean;
+}): { cleanup: () => void; refresh: () => void } {
+	// SAFETY: Pi's own prototype — the private fields listed in
+	// MarkdownInternals are what it actually carries; installCopyButtons
+	// checks the method shapes at runtime before patching.
+	const markdownProto = Markdown.prototype as unknown as MarkdownInternals & Record<symbol, unknown>;
+	// SAFETY: prototype cast, same invariant as markdownProto above.
+	const userProto = UserMessageComponent.prototype as unknown as UserMessageInternals;
+	// SAFETY: prototype cast, same invariant as markdownProto above.
+	const altScreenProto = TuiAltScreen.prototype as unknown as AltScreenInternals;
+
+	const refresh = () => {
+		press = undefined;
+		const tui = options.getTui();
+		tui?.invalidate();
+		tui?.requestRender();
+	};
+	if (markdownProto[PATCH_KEY]) return { cleanup: () => {}, refresh };
+
+	if (typeof markdownProto.render !== "function" || typeof markdownProto.renderToken !== "function"
+		|| typeof markdownProto.invalidate !== "function" || typeof altScreenProto.handleMouseEvent !== "function"
+		|| typeof altScreenProto.createMouseEvent !== "function") {
+		return { cleanup: () => {}, refresh };
+	}
+	let installed = true;
+	const active = () => installed && options.isEnabled() && options.getTui()?.mode === "fullscreen";
+	let markdownRegions = new WeakMap<object, MarkdownState>();
+	let userRegions = new WeakMap<object, { region: CopyRegion; source: readonly string[]; label: string; width: number; lines: readonly string[] }>();
+	const markerPrefix = `${MARKER_PREFIX}${randomUUID()}:`;
+	const markerPattern = new RegExp(`${markerPrefix}(\\d+):([01])\x07`, "g");
+	const copy = (text: string) => {
+		const tui = options.getTui();
+		const flash = (message: string) => {
+			if (installed && tui === options.getTui() && tui instanceof TuiAltScreen) tui.flash(message);
+		};
+		copyToClipboard(text).then(() => flash("Copied!"), () => flash("Copy failed"));
+	};
+	const label = () => options.getTheme().fg("muted", LABEL);
+
+	const originalRender = markdownProto.render;
+	const originalRenderToken = markdownProto.renderToken;
+	const originalMarkdownMouse = markdownProto.handleMouse;
+	const originalUserRender = userProto.render;
+	const originalUserMouse = userProto.handleMouse;
+	const originalAltScreenMouse = altScreenProto.handleMouseEvent;
+
+	const restores = [
+		patch(altScreenProto, "handleMouseEvent", function (this: AltScreenInternals, raw) {
+			// Pi's stable TUI Proxy binds methods to the real renderer and forwards fields.
+			// The child list identifies that renderer, even when mode switches reuse a terminal.
+			if (!active() || this.children !== options.getTui()?.children) {
+				press = undefined;
+				return originalAltScreenMouse.call(this, raw);
+			}
+			const motion = (raw.button & 32) !== 0;
+			if (!raw.release && !motion) press = undefined;
+			// Leave press/drag to Pi's selection; intercept only a qualifying release before copy-on-select runs.
+			if (press && (raw.release || motion)) {
+				const event = this.createMouseEvent(raw.release ? "release" : "drag", raw.button, raw.x, raw.y);
+				if (handleCopyMouse(press.owner, [], event, press.onCopy)) {
+					this.resetTextSelection();
+					this.requestRender();
+					return;
+				}
+			}
+			return originalAltScreenMouse.call(this, raw);
+		}),
+		patch(markdownProto, "renderToken", function (this: MarkdownInternals, token, width, nextTokenType, styleContext) {
+			const scope = renderScope;
+			if (!installed || !scope?.active || scope.owner !== this || token.type !== "code") {
+				return originalRenderToken.call(this, token, width, nextTokenType, styleContext);
+			}
+			const showLabel = scope.label && width >= MIN_FRAME_WIDTH + LABEL.length + 2;
+			const id = scope.state.nextId++;
+			const marker = `${markerPrefix}${id}:${showLabel ? 1 : 0}\x07`;
+			let lines: string[];
+			if (scope.frame && width >= MIN_FRAME_WIDTH) {
+				const theme = options.getTheme();
+				const highlightCache = this.blockHighlightedCode instanceof Map ? this.blockHighlightedCode : undefined;
+				lines = renderFramedCode(this.theme, token.text, token.lang, width, showLabel ? label() : undefined,
+					(text) => theme.fg("borderMuted", text), marker, highlightCache);
+				// Same spacing rule as Pi's own code-block rendering.
+				if (nextTokenType && nextTokenType !== "space") lines.push("");
+			} else {
+				lines = originalRenderToken.call(this, token, width, nextTokenType, styleContext);
+				// Unlabeled occurrences still count toward the current source ordinal.
+				lines[0] = marker + (lines[0] ?? "");
+			}
+			scope.state.descriptors.set(id, { text: token.text, label: showLabel });
+			return lines;
+		}),
+		patch(markdownProto, "render", function (this: MarkdownInternals, width) {
+			if (!installed) return originalRender.call(this, width);
+			const enabled = active();
+			const previous = markdownRegions.get(this);
+			const state: MarkdownState = previous ?? { active: enabled, regions: [], descriptors: new Map(), nextId: 0 };
+			if (!previous) {
+				markdownRegions.set(this, state);
+				// A component may already have cached native fences before this installation.
+				this.invalidate();
+			} else if (state.active !== enabled) {
+				this.invalidate();
+				cancelStalePress(this, []);
+				state.active = enabled;
+				state.policy = undefined;
+			}
+			const run = () => {
+				const outer = renderScope;
+				renderScope = { owner: this, state, active: enabled, frame: false, label: false };
+				try { return originalRender.call(this, width); }
+				finally { renderScope = outer; }
+			};
+			try {
+				let nativeLines = run();
+				if (state.source === nativeLines && state.lines) return state.lines;
+				// A retained native block can outlive its description after a renderer change.
+				const missing = nativeLines.some((line) => [...line.matchAll(markerPattern)].some((match) => !state.descriptors.has(Number(match[1]))));
+				if (missing) {
+					this.invalidate();
+					nativeLines = run();
+				}
+				// Pi shares cached output across frames; strip markers only in our own array.
+				const lines = [...nativeLines];
+				const source = typeof this.text === "string" ? this.text : "";
+				const regions: CopyRegion[] = [];
+				const live = new Set<number>();
+				let ordinal = 0;
+				for (const [row, line] of lines.entries()) {
+					let clean = "";
+					let from = 0;
+					for (const match of line.matchAll(markerPattern)) {
+						clean += line.slice(from, match.index);
+						from = match.index + match[0].length;
+						const id = Number(match[1]);
+						const block = state.descriptors.get(id);
+						const currentOrdinal = ordinal++;
+						if (block) live.add(id);
+						if (match[2] !== "1") continue;
+						const suffix = line.slice(from);
+						const labelAt = suffix.indexOf(LABEL);
+						if (labelAt < 0 || stripAnsi(suffix.slice(0, labelAt)) !== "") continue;
+						if (!block?.label || !enabled) {
+							// Preserve styles and width while removing an unresolved extension label.
+							clean += suffix.slice(0, labelAt) + " ".repeat(LABEL.length);
+							from += labelAt + LABEL.length;
+							continue;
+						}
+						const region = { row, col: visibleWidth(clean), width: LABEL.length,
+							text: restoreTabs(source, currentOrdinal, block.text) };
+						regionTargets.set(region, `${currentOrdinal}\0${source}`);
+						regions.push(region);
+					}
+					// Only sanitize the final array; native block lines retain their descriptor IDs.
+					lines[row] = clean + line.slice(from);
+				}
+				for (const id of state.descriptors.keys()) if (!live.has(id)) state.descriptors.delete(id);
+				cancelStalePress(this, regions);
+				state.source = nativeLines;
+				state.lines = lines;
+				state.regions = regions;
+				return lines;
+			} catch (error) {
+				cancelStalePress(this, []);
+				state.source = undefined;
+				state.lines = undefined;
+				state.regions = [];
+				state.descriptors.clear();
+				state.policy = undefined;
+				this.invalidate();
+				throw error;
+			}
+		}),
+		patch(markdownProto, "handleMouse", function (this: MarkdownInternals, event) {
+			if (!active()) {
+				cancelStalePress(this, []);
+				return originalMarkdownMouse?.call(this, event);
+			}
+			const regions = markdownRegions.get(this)?.regions ?? [];
+			return handleCopyMouse(this, regions, event, copy) ?? originalMarkdownMouse?.call(this, event);
+		}),
+		patch(userProto, "render", function (this: UserMessageInternals, width) {
+			if (!installed) return originalUserRender.call(this, width);
+			const nativeLines = originalUserRender.call(this, width);
+			const pad = typeof this.outputPad === "number" ? this.outputPad : 1;
+			const col = width - pad - LABEL.length;
+			if (!active() || nativeLines.length < 2 || col < 1 || typeof this.text !== "string") {
+				cancelStalePress(this, []);
+				userRegions.delete(this);
+				return nativeLines;
+			}
+			// The last row is the bubble's bottom padding, so the label never shares a row with a code-block label.
+			const row = nativeLines.length - 1;
+			const theme = options.getTheme();
+			const button = theme.bg("userMessageBg", label());
+			const cached = userRegions.get(this);
+			if (cached && cached.source === nativeLines && cached.label === button && cached.width === width
+				&& cached.region.row === row && cached.region.col === col && cached.region.text === this.text) {
+				return cached.lines;
+			}
+			const lines = [...nativeLines];
+			lines[row] = compositeTuiLine(lines[row] ?? "", button, col, LABEL.length, width);
+			const region = { row, col, width: LABEL.length, text: this.text };
+			cancelStalePress(this, [region]);
+			userRegions.set(this, {
+				region,
+				source: nativeLines, label: button, width, lines,
+			});
+			return lines;
+		}),
+		patch(userProto, "handleMouse", function (this: UserMessageInternals, event) {
+			if (!active()) {
+				cancelStalePress(this, []);
+				return originalUserMouse?.call(this, event);
+			}
+			const region = userRegions.get(this)?.region;
+			return handleCopyMouse(this, region ? [region] : [], event, copy) ?? originalUserMouse?.call(this, event);
+		}),
+	];
+	markdownProto[PATCH_KEY] = true;
+	refresh();
+
+	return {
+		cleanup: () => {
+			if (!installed) return;
+			installed = false;
+			for (const restore of restores) restore();
+			delete markdownProto[PATCH_KEY];
+			press = undefined;
+			markdownRegions = new WeakMap();
+			userRegions = new WeakMap();
+			try {
+				refresh();
+			} catch {
+				// The TUI may already be stopping during shutdown.
+			}
+		},
+		refresh,
+	};
+}
+
+// ---------------------------------------------------------------- compact tool view
+// Ported from pi-open-tui's tool-view, generic branch only: builtin-tool-renderer.ts
+// owns the builtins; every other (extension/MCP) tool gets a compact one-line
+// row, with the native renderer's card on expansion.
+
+type RenderCall = NonNullable<ToolRenderers["renderCall"]>;
+type RenderResult = NonNullable<ToolRenderers["renderResult"]>;
+type RenderContext = Parameters<RenderCall>[2];
+type ToolResult = Parameters<RenderResult>[0];
+type Args = Record<string, unknown>;
+
+// Label overrides for the tools this view recognizes; everything else (MCP,
+// extension tools) falls back to a sanitized display of its raw name.
+const TOOL_LABELS = {
+	read: "Read",
+	bash: "Bash",
+	powershell: "PowerShell",
+	edit: "Edit",
+	write: "Write",
+	grep: "Grep",
+	find: "Find",
+	ls: "LS",
+	codemode: "Codemode",
+	tool_search: "Tool Search",
+} satisfies Record<string, string>;
+
+// builtin-tool-renderer.ts re-registers these under the same names; it owns
+// their display, so the compact wrapper skips them.
+const BUILTIN_TOOL_NAMES = new Set([
+	"read", "bash", "powershell", "edit", "write", "grep", "find", "ls",
+]);
+
+/** Arguments that best identify a call to a tool this view knows nothing else about. */
+const GENERIC_DETAIL_KEYS = ["command", "query", "sql", "pattern", "prompt", "task", "url", "path", "file_path"];
+const GENERIC_DETAIL_ARGS = 3;
+const GENERIC_DETAIL_VALUE_CHARS = 80;
+
+/** Per-row slots: the native renderers keep their own state and components here. */
+interface RowState {
+	nativeState: Record<string, unknown>;
+	nativeCall?: Component;
+	nativeResult?: Component;
+	callCard?: Box;
+	callCardBottom?: Spacer;
+	resultCard?: Box;
+	hasResult?: boolean;
+	startedAt?: number;
+	pulse?: ReturnType<typeof setInterval>;
+	pulseBright?: boolean;
+}
+
+function plural(count: number, one: string, many = `${one}s`): string {
+	return `${count} ${count === 1 ? one : many}`;
+}
+
+/**
+ * Streaming output arrives raw: drop escape sequences and control characters as Pi does,
+ * and keep only the text after a lone `\r` so progress bars show their latest frame.
+ */
+function cleanOutput(text: string): string {
+	return stripAnsi(text)
+		.replace(/\r\n/g, "\n")
+		.split("\n")
+		.map((line) => {
+			const frames = line.replace(/\r+$/, "");
+			return frames.slice(frames.lastIndexOf("\r") + 1);
+		})
+		.join("\n")
+		.replace(/[\x00-\x08\x0B\x0C\x0E-\x1F\uFFF9-\uFFFB]/g, "");
+}
+
+function textOutput(result: ToolResult): string {
+	return cleanOutput(result.content.map((block) => (block.type === "text" ? block.text : "")).join("\n"));
+}
+
+function sanitizeStatus(text: string): string {
+	return stripAnsi(text)
+		.replace(/[\u0000-\u001f\u007f-\u009f]/g, " ")
+		.replace(/ +/g, " ")
+		.trim();
+}
+
+/** `rel` when `path` is `base` or inside it; undefined for siblings such as `/home/sam-old`. */
+function inside(base: string, path: string): string | undefined {
+	const rel = relative(base, path);
+	return rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel) ? rel.split(sep).join("/") : undefined;
+}
+
+function displayPath(path: string, cwd: string, home = homedir()): string {
+	if (!path || !isAbsolute(path)) return path;
+	const inCwd = inside(cwd, path);
+	if (inCwd) return inCwd;
+	const inHome = inside(home, path);
+	if (inHome === undefined) return path;
+	return inHome === "" ? "~" : `~/${inHome}`;
+}
+
+/** First command line, with a `… (+N lines)` hint for multi-line commands. */
+function firstLine(text: string): string {
+	const lines = text.replace(/\r\n?/g, "\n").trim().split("\n");
+	const head = lines[0] ?? "";
+	return lines.length > 1 ? `${head} … (+${lines.length - 1} lines)` : head;
+}
+
+/** `Tool(...)` for tools with unknown arguments: the most identifying one, else the first few as `key=value`. */
+function genericDetail(args: Args, cwd: string): string {
+	for (const key of GENERIC_DETAIL_KEYS) {
+		const value = args[key];
+		if (typeof value !== "string" || !value.trim()) continue;
+		return key === "path" || key === "file_path" ? displayPath(value, cwd) : firstLine(value);
+	}
+	return Object.entries(args)
+		.filter(([, value]) => value !== undefined && value !== null)
+		.slice(0, GENERIC_DETAIL_ARGS)
+		.map(([key, value]) => {
+			const shown = typeof value === "string" ? firstLine(value) : JSON.stringify(value) ?? String(value);
+			return `${key}=${shown.slice(0, GENERIC_DETAIL_VALUE_CHARS)}`;
+		})
+		.join(", ");
+}
+
+function details(result: ToolResult): Record<string, unknown> {
+	const value: unknown = result.details;
+	return typeof value === "object" && value !== null ? (value as Record<string, unknown>) : {};
+}
+
+function truncation(result: ToolResult): { truncated: boolean; totalLines?: number } {
+	const value = details(result).truncation;
+	if (typeof value !== "object" || value === null) return { truncated: false };
+	const { truncated, totalLines } = value as { truncated?: unknown; totalLines?: unknown };
+	return { truncated: truncated === true, totalLines: typeof totalLines === "number" ? totalLines : undefined };
+}
+
+/**
+ * One-line summary for a tool whose output format is unknown, so nothing is parsed out of it.
+ * The first line goes last so narrow rows cut it before the counts and duration.
+ */
+function summarizeGeneric(result: ToolResult, duration = ""): string {
+	const body = textOutput(result).split("\n").filter((line) => line.trim());
+	const images = result.content.filter((block) => block.type === "image").length;
+	const head = sanitizeStatus((body[0] ?? "").replace(/^#+\s+/, ""));
+	const info = truncation(result);
+	const totalLines = info.truncated && typeof info.totalLines === "number"
+		&& Number.isSafeInteger(info.totalLines) && info.totalLines >= body.length
+		? info.totalLines : body.length;
+	const counts = [
+		...(totalLines ? [plural(totalLines, "line")] : []),
+		...(images ? [plural(images, "image")] : []),
+	].join(" · ");
+	return (counts || "Done") + (info.truncated ? " · truncated" : "") + duration + (head ? ` · ${head}` : "");
+}
+
+/** One-line summary for a failed call: the error's first line. */
+function summarizeError(result: ToolResult): string {
+	const text = textOutput(result).trim();
+	return text.split("\n").find((line) => line.trim())?.trim() ?? "Failed";
+}
+
+function formatElapsed(ms: number): string {
+	return ms < 1000 ? `${Math.round(ms)}ms` : `${(ms / 1000).toFixed(1)}s`;
+}
+
+/** Stable rows reuse their final lines until width, theme, or invalidation changes them. */
+function stableLines(build: (width: number) => string[], theme: Theme): Component {
+	let cache: { width: number; colors: Theme["colors"]; lines: string[] } | undefined;
+	return {
+		render(width) {
+			const colors = theme.colors;
+			if (cache && cache.width === width && cache.colors === colors) return cache.lines;
+			const rendered = build(width).map((line) => truncateToWidth(line, Math.max(0, width), "…"));
+			cache = { width, colors, lines: rendered };
+			return rendered;
+		},
+		invalidate() { cache = undefined; },
+	};
+}
+
+/** Streaming (partial) rows re-render every frame, so they never cache. */
+function liveLines(build: (width: number) => string[], _theme: Theme): Component {
+	return {
+		render(width) {
+			return build(width).map((line) => truncateToWidth(line, Math.max(0, width), "…"));
+		},
+		invalidate() {},
+	};
+}
+
+function rowState(context: RenderContext): RowState {
+	const state = context.state as Partial<RowState>;
+	state.nativeState ??= {};
+	return state as RowState;
+}
+
+function nativeContext(context: RenderContext, row: RowState, lastComponent: Component | undefined): RenderContext {
+	return { ...context, state: row.nativeState, lastComponent };
+}
+
+function statusBg(theme: Theme, context: RenderContext): (text: string) => string {
+	let bg: ThemeBg;
+	if (context.isPartial) bg = "toolPendingBg";
+	else if (context.isError) bg = "toolErrorBg";
+	else bg = "toolSuccessBg";
+	return (text) => theme.bg(bg, text);
+}
+
+function stopPulse(row: RowState): void {
+	if (row.pulse) clearInterval(row.pulse);
+	row.pulse = undefined;
+}
+
+/** Pi's expanded card for a tool without its own call renderer. */
+function genericCall(toolName: string, args: unknown, theme: Theme): Component {
+	const entries = typeof args === "object" && args !== null ? Object.entries(args) : [];
+	const rows = entries.map(([key, value]) => {
+		const shown = typeof value === "string" ? value : JSON.stringify(value, null, 2) ?? String(value);
+		return `  ${sanitizeStatus(key)}: ${cleanOutput(shown).replace(/\t/g, "   ").split("\n").join("\n    ")}`;
+	});
+	const title = theme.fg("toolTitle", theme.bold(sanitizeStatus(toolName)));
+	return new Text(rows.length ? `${title}\n${theme.fg("muted", rows.join("\n"))}` : title, 0, 0);
+}
+
+/** Pi's expanded card for a tool without its own result renderer. Pi still draws images it can show. */
+function genericResult(result: ToolResult, theme: Theme, context: RenderContext): Component {
+	const inline = getCapabilities().images && context.showImages;
+	const missing: string[] = [];
+	if (!inline) {
+		for (const block of result.content) {
+			if (block.type === "image") {
+				missing.push(imageFallback(block.mimeType, getImageDimensions(block.data, block.mimeType) ?? undefined));
+			}
+		}
+	}
+	const output = [textOutput(result).replace(/\t/g, "   "), ...missing].filter(Boolean).join("\n");
+	return new Text(output ? theme.fg("toolOutput", output) : "", 0, 0);
+}
+
+function createCompactRenderers(
+	toolName: string,
+	native: ToolRenderers | undefined,
+	running: Map<string, RowState | undefined>,
+): ToolRenderers {
+	const label = Object.hasOwn(TOOL_LABELS, toolName)
+		? TOOL_LABELS[toolName as keyof typeof TOOL_LABELS]
+		: sanitizeStatus(toolName);
+	const nativeShell = native?.renderShell;
+	const renderNativeCall: RenderCall | undefined = native?.renderCall
+		?? ((args, theme) => genericCall(toolName, args, theme));
+	const renderNativeResult: RenderResult | undefined = native?.renderResult
+		?? ((result, _options, theme, context) => genericResult(result, theme, context));
+	// Expanded rows hand off to the native renderer so nothing is hidden.
+	const showNative = (context: RenderContext) => context.expanded;
+	// A collapsed row still feeds its native renderer on completion, for its own timers.
+	const feedCollapsedNative = (row: RowState, isPartial: boolean, isError: boolean) =>
+		row.nativeCall !== undefined && (!isPartial || isError);
+
+	return {
+		renderShell: "self",
+		renderCall(args, theme, context) {
+			const row = rowState(context);
+			if (context.expanded || feedCollapsedNative(row, context.isPartial, context.isError)) {
+				row.nativeCall = renderNativeCall(args, theme, nativeContext(context, row, row.nativeCall));
+			}
+			if (context.executionStarted) row.startedAt ??= Date.now();
+			const live = context.executionStarted && context.isPartial && !context.isError;
+			// Actual execution events exclude history rebuilding and HTML export's partial call context.
+			if (live && !context.expanded && running.has(context.toolCallId)) {
+				running.set(context.toolCallId, row);
+				if (!row.pulse) {
+					row.pulseBright = true;
+					row.pulse = setInterval(() => {
+						row.pulseBright = !row.pulseBright;
+						context.invalidate();
+					}, 1000);
+					row.pulse.unref();
+				}
+			} else {
+				stopPulse(row);
+			}
+			if (showNative(context) && row.nativeCall) {
+				if (nativeShell === "self") return row.nativeCall;
+				// Recreate Pi's default card: top padding, call, then result (or bottom padding while pending).
+				row.callCard ??= new Box(context.outputPad, 0);
+				row.callCardBottom ??= new Spacer(1);
+				row.callCard.setBgFn(statusBg(theme, context));
+				row.callCard.setPaddingX(context.outputPad);
+				row.callCard.clear();
+				row.callCard.addChild(new Spacer(1));
+				row.callCard.addChild(row.nativeCall);
+				row.callCard.addChild(row.callCardBottom);
+				return row.callCard;
+			}
+			let color: ThemeColor;
+			if (context.isError) color = "error";
+			else if (context.isPartial) color = live && row.pulseBright !== false ? "accent" : "dim";
+			else color = "success";
+			const titleColor = context.isPartial || context.isError ? "toolTitle" : "dim";
+			const callArgs = (args ?? {}) as Args;
+			const detail = sanitizeStatus(genericDetail(callArgs, context.cwd));
+			const pad = " ".repeat(context.outputPad);
+			return (context.isPartial ? liveLines : stableLines)(() => {
+				const title = titleColor === "dim" ? label : theme.bold(label);
+				const detailColor: ThemeColor = context.isPartial || context.isError ? "muted" : "dim";
+				const call = pad + theme.fg(color, GLYPHS.toolCall) + " " + theme.fg(titleColor, title)
+					+ (detail ? theme.fg(detailColor, `(${detail})`) : "");
+				// Pi does not call renderResult until the tool provides its first result.
+				if (live && !row.hasResult) {
+					const elapsed = row.startedAt === undefined ? "" : ` ${formatElapsed(Date.now() - row.startedAt)}`;
+					const gutter = `${pad}  ${theme.fg("dim", GLYPHS.toolResult)}  `;
+					return [call, gutter + theme.fg("warning", `Running…${elapsed}`)];
+				}
+				return [call];
+			}, theme);
+		},
+
+		renderResult(result, options, theme, context) {
+			const row = rowState(context);
+			row.hasResult = true;
+			const partial = options.isPartial && !context.isError;
+			if (!options.isPartial || context.isError) stopPulse(row);
+			if (context.expanded || feedCollapsedNative(row, options.isPartial, context.isError)) {
+				row.nativeResult = renderNativeResult(result, options, theme, nativeContext(context, row, row.nativeResult));
+			}
+			if (showNative(context) && row.nativeResult) {
+				if (nativeShell === "self") return row.nativeResult;
+				// The result now closes the card, so the call card drops its pending bottom padding.
+				if (row.callCard && row.callCardBottom) row.callCard.removeChild(row.callCardBottom);
+				row.resultCard ??= new Box(context.outputPad, 0);
+				row.resultCard.setBgFn(statusBg(theme, context));
+				row.resultCard.setPaddingX(context.outputPad);
+				row.resultCard.clear();
+				row.resultCard.addChild(row.nativeResult);
+				row.resultCard.addChild(new Spacer(1));
+				return row.resultCard;
+			}
+			const pad = " ".repeat(context.outputPad);
+			const duration = context.durationMs !== undefined ? ` · ${formatElapsed(context.durationMs)}` : "";
+			let summary: string;
+			if (partial) summary = "";
+			else if (context.isError) summary = summarizeError(result);
+			else summary = summarizeGeneric(result, duration);
+			return (partial ? liveLines : stableLines)(() => {
+				const gutter = `${pad}  ${theme.fg("dim", GLYPHS.toolResult)}  `;
+				if (partial) {
+					const elapsed = row.startedAt === undefined ? "" : ` ${formatElapsed(Date.now() - row.startedAt)}`;
+					return [gutter + theme.fg("warning", `Running…${elapsed}`)];
+				}
+				if (context.isError) return [gutter + theme.fg("error", summary)];
+				return [gutter + theme.fg("dim", summary)];
+			}, theme);
+		},
+	};
+}
+
+function registerCompactToolViews(pi: ExtensionAPI): void {
+	const running = new Map<string, RowState | undefined>();
+	pi.on("tool_execution_start", (event) => { running.set(event.toolCallId, undefined); });
+	pi.on("tool_execution_end", (event) => {
+		const row = running.get(event.toolCallId);
+		if (row) stopPulse(row);
+		running.delete(event.toolCallId);
+	});
+	pi.on("session_shutdown", () => {
+		for (const row of running.values()) if (row) stopPulse(row);
+		running.clear();
+	});
+	pi.registerToolRenderer((toolName, next) => {
+		const native = next();
+		// Builtins keep the renderers builtin-tool-renderer.ts registered.
+		if (BUILTIN_TOOL_NAMES.has(toolName)) return native;
+		return createCompactRenderers(toolName, native, running);
+	});
+}
+
+// ---------------------------------------------------------------- extension
+
+export default function pengusShell(pi: ExtensionAPI): void {
+	let liveTui: TUI | undefined;
+	let liveTheme: Theme | undefined;
+	let footerData: ReadonlyFooterDataProvider | undefined;
+	let myRoot: Component | undefined;
+	let bgPaintedFor: TUI | undefined;
+	let timer: ReturnType<typeof setInterval> | undefined;
+	let lastCtx: ExtensionContext | undefined;
+	let snapshot: PanelData | undefined;
+	let copyButtons: { cleanup: () => void; refresh: () => void } | undefined;
+
+	const telemetry = new TurnTelemetryTracker();
+
+	registerCompactToolViews(pi);
+	pi.registerMarkdownTransformer(markCopyScope);
+
+	const refreshSnapshot = (): void => {
+		if (lastCtx === undefined) return;
+		snapshot = buildSnapshot(lastCtx, footerData);
+	};
+
+	const paintBackground = (tui: TUI): void => {
+		if (bgPaintedFor === tui) return;
+		bgPaintedFor = tui;
+		tui.terminal.write(escapeSequence(`]11;${BG}\x1b\\`));
+	};
+
+	const ensureWrapped = (tui: TUI, theme: Theme): void => {
+		if (!isViewportTui(tui)) return; // regular mode has no layout root
+		const root = tui.getMountedRoots()[0];
+		if (!root || root === myRoot) return; // already wrapped
+		myRoot = new HStack([
+			{ component: root, basis: 0, grow: 1, shrink: 1, minSize: 1 },
+			{
+				component: buildPanel(() => liveTheme ?? theme, () => snapshot),
+				basis: PANEL_WIDTH,
+				grow: 0,
+				shrink: 0,
+				visible: (viewport) => viewport.width >= MIN_WIDTH_FOR_PANEL,
+			},
+		]);
+		tui.setLayoutRoot(myRoot);
+	};
+
+	pi.on("session_start", (_event, ctx) => {
+		lastCtx = ctx;
+		refreshSnapshot();
+		if (ctx.mode !== "tui") return;
+		copyButtons ??= installCopyButtons({
+			getTui: () => liveTui,
+			getTheme: () => liveTheme ?? ctx.ui.theme,
+			isEnabled: () => true,
+		});
+		const factory = (tui: TUI, theme: Theme): Component => {
+			liveTui = tui;
+			liveTheme = theme;
+			paintBackground(tui);
+			ensureWrapped(tui, theme);
+			return buildHeader(theme, () => snapshot);
+		};
+		ctx.ui.setHeader(factory);
+		ctx.ui.setFooter((_tui, _theme, data) => {
+			footerData = data;
+			return blankFooter();
+		});
+		timer ??= setInterval(() => {
+			// Re-assert the layout wrap after mode switches reset the root, and
+			// keep the panel data fresh (git, totals, todo/queue).
+			refreshSnapshot();
+			lastCtx?.ui.setHeader(factory);
+		}, REASSERT_MS);
+	});
+
+	pi.on("session_shutdown", () => {
+		if (timer !== undefined) {
+			clearInterval(timer);
+			timer = undefined;
+		}
+		copyButtons?.cleanup();
+		copyButtons = undefined;
+		liveTui?.terminal.write(escapeSequence("]111\x1b\\")); // reset bg (OSC 111)
+		bgPaintedFor = undefined;
+		myRoot = undefined;
+		liveTui = undefined;
+		liveTheme = undefined;
+		footerData = undefined;
+		lastCtx = undefined;
+		snapshot = undefined;
+	});
+
+	pi.on("agent_start", (event) => {
+		telemetry.handle(event);
+	});
+	pi.on("turn_start", (event) => {
+		telemetry.handle(event);
+	});
+	pi.on("message_start", (event) => {
+		telemetry.handle(event);
+	});
+	pi.on("message_update", (event) => {
+		telemetry.handle(event);
+	});
+	pi.on("message_end", (event, ctx) => {
+		telemetry.handle(event);
+		lastCtx = ctx;
+		refreshSnapshot();
+	});
+	pi.on("tool_execution_start", (event) => {
+		telemetry.handle(event);
+	});
+	pi.on("tool_execution_end", (_event, ctx) => {
+		lastCtx = ctx;
+		refreshSnapshot();
+	});
+	pi.on("turn_end", (event) => {
+		telemetry.handle(event);
+	});
+	pi.on("agent_end", (_event, ctx) => {
+		lastCtx = ctx;
+		refreshSnapshot();
+	});
+	pi.on("agent_settled", (event, ctx) => {
+		lastCtx = ctx;
+		const turnTelemetry = telemetry.handle(event);
+		if (turnTelemetry !== undefined && ctx.mode === "tui") {
+			const message = formatTurnTelemetry(turnTelemetry, ctx.ui.theme);
+			if (message) ctx.ui.notify(message, "info");
+		}
+		refreshSnapshot();
+	});
+	pi.on("model_select", (_event, ctx) => {
+		lastCtx = ctx;
+		refreshSnapshot();
+	});
+	pi.on("thinking_level_select", (_event, ctx) => {
+		lastCtx = ctx;
+		refreshSnapshot();
+	});
+	pi.on("session_compact", (_event, ctx) => {
+		lastCtx = ctx;
+		refreshSnapshot();
+	});
+	pi.on("session_tree", (_event, ctx) => {
+		lastCtx = ctx;
+		refreshSnapshot();
+	});
+}

@@ -1,6 +1,6 @@
 # pi-config
 
-My [pi](https://pi.dev) coding-agent config, reproducible: settings, global `AGENTS.md`, custom theme, extensions (mdlive, vault, tool renderer, dashboard), keybindings, teaching skills, and the package list — plus a one-line installer.
+My [pi](https://pi.dev) coding-agent config, reproducible: settings, global `AGENTS.md`, custom theme, extensions (mdlive, vault, tool renderer, pengus-shell), keybindings, teaching skills, and the package list — plus a one-line installer.
 
 ## Install
 
@@ -22,17 +22,16 @@ Requirements: Linux/macOS, Node.js ≥ 22 with npm, `git`.
 | --- | --- |
 | `~/.pi/agent/settings.json` | theme, model defaults, thinking level, tools, package list |
 | `~/.pi/agent/AGENTS.md` | global instructions (learning / researching / coding rules) |
-| `~/.pi/agent/open-tui.json` | pi-open-tui appearance config (header, inline footer, telemetry, tool view) |
 | `~/.pi/agent/keybindings.json` | custom keybindings (session new/tree/resume, prompt history) |
 | `~/.pi/agent/themes/kengus.json` | active theme — the Kengus palette (your zed theme: Tokyo Night × Kanagawa mix); `pengus.json` (gruvbox pink & mint) ships as a fallback |
 | `~/.pi/agent/extensions/mdlive.ts` | live Markdown mirror of agent output (auto-links in `.learn/` folders) |
 | `~/.pi/agent/extensions/vault.ts` | `/vault` knowledge-vault working set: link a vault, create typed "spaces", inject the space's schema + rules per turn |
 | `~/.pi/agent/vault/profiles/*.md` | declarative space profiles (`project`, `study`) — add a domain by writing markdown, no code |
 | `~/.pi/agent/extensions/builtin-tool-renderer.ts` | compact call/result rendering for the built-in tools (`read`, `grep`, `find`, `ls`, `bash`, `edit`, `write`) — same tools, same behavior, nicer output |
-| `~/.pi/agent/extensions/dashboard.ts` | `/dash` overlay: session, model, context usage, tokens, cost, and git state at a glance |
+| `~/.pi/agent/extensions/pengus-shell.ts` | the pi chrome: kengus background paint, a live side panel (session, model + thinking, context bar, tokens, cost, git, todo/queue), slim header, telemetry notify, copy buttons, compact tool view for extension/MCP tools — replaces pi-open-tui and `/dash` |
 | `~/.pi/agent/skills/*` | teach / probe / learn-profile / learn-verify / learn-visual (one-to-one tutoring skills) |
 | `~/.config/mcp/mcp.json` | context7 MCP server (no status icon) |
-| pi packages | `pi-web-access`, `pi-subagents`, `pi-lens`, `pi-simplify`, `pi-mcp-adapter`, `pi-open-tui`, `rpiv-todo`, `rpiv-ask-user-question`, `SoL-Pi` |
+| pi packages | `pi-web-access`, `pi-subagents`, `pi-lens`, `pi-simplify`, `pi-mcp-adapter`, `rpiv-todo`, `rpiv-ask-user-question`, `SoL-Pi` |
 
 Re-running is safe: files are overwritten from the repo, your `auth.json` and sessions are never touched. An existing `~/.config/mcp/mcp.json` is backed up first.
 
@@ -50,9 +49,9 @@ Re-running is safe: files are overwritten from the repo, your `auth.json` and se
 
 ```text
 agent/          # dropped into ~/.pi/agent/
-  settings.json  AGENTS.md  open-tui.json  keybindings.json
+  settings.json  AGENTS.md  keybindings.json
   themes/{pengus,kengus}.json
-  extensions/{mdlive,vault,builtin-tool-renderer,dashboard}.ts
+  extensions/{mdlive,vault,builtin-tool-renderer,pengus-shell}.ts
   vault/profiles/{project,study}.md
   skills/{teach,probe,learn-*}
 config/mcp.json # → ~/.config/mcp/mcp.json
