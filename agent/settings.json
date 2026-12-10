@@ -24,8 +24,7 @@
     "git:github.com/NVlabs/SoL-Pi"
   ],
   "enabledModels": [
-    "basalt-qwen4/Qwen4-35B-A3B",
-    "basalt/inkling2"
+    "basalt-qwen4/Qwen4-35B-A3B"
   ],
   "compaction": {
     "enabled": true,

@@ -41,6 +41,7 @@ fi
 mkdir -p "$AGENT_DIR"
 log "Installing settings, AGENTS.md, theme, extensions, skills, UI config..."
 cp "$TMP/repo/agent/settings.json" "$AGENT_DIR/settings.json"
+cp "$TMP/repo/agent/models.json" "$AGENT_DIR/models.json"
 cp "$TMP/repo/agent/AGENTS.md" "$AGENT_DIR/AGENTS.md"
 cp "$TMP/repo/agent/keybindings.json" "$AGENT_DIR/keybindings.json"
 cp "$TMP/repo/agent/pengus-shell.json" "$AGENT_DIR/pengus-shell.json"

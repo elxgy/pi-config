@@ -635,13 +635,13 @@ function buildStrip(
         }
         if (entry.id === "interrupt") {
           if (state.running) {
-            // opencode's grow-shrink as a traveling wave: every cell cycles
-            // ▫ → ▪ → ■ → ▪ phase-offset by index; the peak square gets the
-            // accent color, so one bright square rides the wave.
-            const GROW = ["▫", "▪", "■", "▪"];
+            // opencode's grow-shrink as a traveling comet: one accent peak
+            // with a shrinking ramp on each side; the rest of the row stays
+            // blank so only one square group is visible at a time.
+            const COMET = ["■", "▪", "▫", " ", " ", " ", "▫", "▪"];
             const dots = Array.from({ length: 8 }, (_, index) => {
-              const glyph = GROW[(((index - state.pulsePhase) % 4) + 4) % 4];
-              return theme.fg(glyph === "■" ? "accent" : "dim", glyph);
+              const ahead = (((index - state.pulsePhase) % 8) + 8) % 8;
+              return theme.fg(ahead === 0 ? "accent" : "dim", COMET[ahead]);
             }).join("");
             segments.push(dots + " " + theme.fg("text", "esc") + theme.fg("dim", " interrupt"));
           }
