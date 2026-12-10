@@ -2388,7 +2388,12 @@ export default function pengusShell(pi: ExtensionAPI): void {
   pi.registerMarkdownTransformer(markCopyScope);
 
   const nudge = (): void => {
-    liveTui?.requestRender();
+    // force: one full redraw per change frame. pi-tui seeds screen rows with
+    // "" and the row diff skips rows equal to previousScreen, so a row that
+    // once screened "" (paintBox skips undefined lines) could freeze blank at
+    // idle; resetRenderState clears previousScreen so every change repaints.
+    // Without the force flag the header spinner freezes on its first frame.
+    liveTui?.requestRender(true);
   };
 
   // Same machinery as the tool-row pulses: an unref'd interval that only exists
