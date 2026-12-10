@@ -635,10 +635,10 @@ function buildStrip(
         }
         if (entry.id === "interrupt") {
           if (state.running) {
-            // Chase: one bright dot cycles through the row while a turn runs.
+            // Chase: one bright square cycles through the row while a turn runs.
             const hot = state.pulsePhase % 8;
             const dots = Array.from({ length: 8 }, (_, index) =>
-              theme.fg(index === hot ? "accent" : "dim", "·")).join("");
+              theme.fg(index === hot ? "accent" : "dim", index === hot ? "▪" : "▫")).join("");
             segments.push(dots + " " + theme.fg("text", "esc") + theme.fg("dim", " interrupt"));
           }
           continue;
