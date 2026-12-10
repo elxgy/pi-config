@@ -490,7 +490,11 @@ async function runRpcQuestionnaire(ctx: ExtensionContext, params: Params, open: 
 }
 
 function runTuiQuestionnaire(ctx: ExtensionContext, params: Params, open: OpenQuestion): Promise<Result> {
+  // overlayOptions resolves after the factory runs, outside its scope;
+  // capture the TUI inside the factory so the width can follow the terminal.
+  let modalTui: TUI | undefined;
   return ctx.ui.custom<Result>((tui, theme, keybindings, done) => {
+    modalTui = tui;
     let settled = false;
     let abortListener: (() => void) | undefined;
     const finishOnce = (result: Result) => {
@@ -515,7 +519,7 @@ function runTuiQuestionnaire(ctx: ExtensionContext, params: Params, open: OpenQu
     // instead of the compositor dock, and the transcript stays visible.
     overlay: true,
     overlayOptions: () => ({
-      width: Math.max(48, Math.min(tui.terminal.columns - 10, 112)),
+      width: Math.max(48, Math.min((modalTui?.terminal.columns ?? 100) - 10, 112)),
       minWidth: 48,
       margin: 1,
     }),
