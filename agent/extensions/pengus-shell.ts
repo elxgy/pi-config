@@ -27,13 +27,14 @@ import type {
   ToolRenderers,
 } from "@earendil-works/pi-coding-agent";
 import {
-  copyToClipboard, CustomEditor, getAgentDir, ToolExecutionComponent, UserMessageComponent,
+  AssistantMessageComponent, copyToClipboard, CustomEditor, getAgentDir, ToolExecutionComponent, UserMessageComponent,
 } from "@earendil-works/pi-coding-agent";
 import type { MarkdownTransformContext } from "@earendil-works/pi-coding-agent";
 import type { AssistantMessage, Usage } from "@earendil-works/pi-ai";
 import { replayFromBranch, replaySoLPlan } from "./pengus-todo/state/replay.ts";
 import { selectTodoSidebar } from "./pengus-todo/state/selectors.ts";
 import { modalBackdrop, SHELL_MODAL } from "./pengus-ui/modal.ts";
+import { registerThinkingLink, setThinkingVisibilityFor, type ThinkingLinkComponent } from "./pengus-ui/thinking-link.ts";
 import {
   backgroundAnsi,
   Box,
@@ -50,6 +51,7 @@ import {
   matchesKey,
   Markdown,
   mixColors,
+  MouseRegion,
   parseColor,
   ScrollView,
   Marked,
@@ -1520,7 +1522,15 @@ function patch<T extends object, K extends keyof T>(target: T, key: K, value: T[
 
 type ToolRenderInternals = {
   result?: { isError?: boolean };
+  expanded: boolean;
+  toolCallId?: string;
+  setExpanded(expanded: boolean): void;
+  createResultRegion(component: Component): Component;
   render(width: number): string[];
+};
+
+type MessageLinkInternals = ThinkingLinkComponent & {
+  hiddenThinkingLabel: string;
 };
 
 type ImageRenderInternals = {
@@ -1806,6 +1816,53 @@ function installCopyButtons(options: {
         const hasImage = lines.some((line) => line.includes("\x1b_G") || line.includes("\x1b]1337;File="));
         if (!hasImage || !bgAnsi || !lines.some((line) => line.includes(bgAnsi))) return lines;
         return lines.map((line, index) => index > 0 && line === "" ? fillRow(line, bgAnsi, width) : line);
+      });
+    })(),
+    // opencode folds thinking into the group summary: a hidden run with an
+    // empty label renders nothing, so a collapsed group shows only the count
+    // and expanding the group reveals the thought text inline. The renderer
+    // drives the flips because only it sees the expansion flag.
+    (function () {
+      // SAFETY: pi's own prototype — the fields listed in MessageLinkInternals
+      // are what updateContent actually reads and writes; the patch only blanks
+      // the hidden-run label and registers the instance before delegating.
+      const msgProto = AssistantMessageComponent.prototype as unknown as MessageLinkInternals;
+      const originalUpdateContent = msgProto.updateContent;
+      return patch(msgProto, "updateContent", function (this: MessageLinkInternals, message, isStreaming) {
+        if (this.hiddenThinkingLabel !== "") this.hiddenThinkingLabel = "";
+        registerThinkingLink(this);
+        return originalUpdateContent.call(this, message, isStreaming);
+      });
+    })(),
+    // Clicks toggle a card even before it carries a result: collapsed empty
+    // rows and the summary row stay clickable, and in-flight cards fold back.
+    (function () {
+      // SAFETY: pi's own prototype — createResultRegion is the factory for the
+      // click region; the patch keeps its MouseRegion contract and drops only
+      // the "needs a result" gate so empty and in-flight rows stay clickable.
+      const toolProto = ToolExecutionComponent.prototype as unknown as ToolRenderInternals;
+      return patch(toolProto, "createResultRegion", function (this: ToolRenderInternals, component) {
+        return new MouseRegion(component, (event: TuiMouseEvent) => {
+          if (event.type !== "click" || event.button !== "left") return undefined;
+          this.setExpanded(!this.expanded);
+          return { handled: true };
+        });
+      });
+    })(),
+    // The expansion flag also drives thinking visibility: collapsing a group
+    // folds the thought back into the summary count, expanding reveals it.
+    // The flip lives on the tool component because the registry above is
+    // this module's instance.
+    (function () {
+      // SAFETY: pi's own prototype — setExpanded is the single mutation point
+      // for the expansion flag (construction stamp, global ctrl+o propagation
+      // and per-card clicks all route through it); toolCallId identifies the
+      // message owner for the registry.
+      const toolProto = ToolExecutionComponent.prototype as unknown as ToolRenderInternals;
+      const originalSetExpanded = toolProto.setExpanded;
+      return patch(toolProto, "setExpanded", function (this: ToolRenderInternals, expanded: boolean) {
+        originalSetExpanded.call(this, expanded);
+        if (this.toolCallId) setThinkingVisibilityFor(this.toolCallId, !this.expanded);
       });
     })(),
     // Kitty upscales an image to fill the requested cell width; a small

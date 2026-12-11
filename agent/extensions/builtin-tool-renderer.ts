@@ -742,11 +742,11 @@ export default function (pi: ExtensionAPI) {
         // shows the running card.
         const live = context.executionStarted && context.isPartial && !context.isError
           && running.has(context.toolCallId);
+        const group = findGroup(context.toolCallId);
         const call = face.call(args, theme);
         if (live) return runningCard(theme, context, row, running, face.label, call);
         stopRowPulse(row);
         if (context.expanded) return expandedCallCard(theme, context, row, call);
-        const group = findGroup(context.toolCallId);
         if (group?.complete) {
           return group.isHead
             ? summaryRow(theme, context, group.summary)
