@@ -38,6 +38,7 @@ import type {
   LsToolDetails,
   ReadToolDetails,
   SessionMessageEntry,
+  SessionEntry,
   Theme,
   ThemeBg,
   ThemeColor,
@@ -203,7 +204,7 @@ function runningCard(
   const glyph: ThemeColor = row.pulseBright === false ? "dim" : "accent";
   const elapsed = row.startedAt === undefined ? "" : ` ${formatDuration(Date.now() - row.startedAt)}`;
   const header = new Text(
-    theme.fg(glyph, GLYPH) + " " + theme.fg("dim", `Running ${label}…${elapsed}`), 0, 0);
+    `${theme.fg(glyph, GLYPH)} ${theme.fg("dim", `Running ${label}…${elapsed}`)}`, 0, 0);
   row.callCard ??= new Box(context.outputPad, 0);
   row.callCardBottom ??= new Spacer(1);
   row.callCard.setBgFn(statusBg(theme, context));
@@ -277,14 +278,16 @@ const CATEGORY_BY_TOOL: Record<string, string> = {
 };
 const CATEGORY_ORDER = ["command", "thought", "read", "write", "edit", "grep", "find", "list", "tool"];
 
-function groupSummary(message: AssistantMessage): string {
+function summaryOf(messages: AssistantMessage[]): string {
   const counts = new Map<string, number>();
-  for (const block of message.content) {
-    if (block.type === "thinking") {
-      counts.set("thought", (counts.get("thought") ?? 0) + 1);
-    } else if (block.type === "toolCall") {
-      const category = CATEGORY_BY_TOOL[block.name] ?? "tool";
-      counts.set(category, (counts.get(category) ?? 0) + 1);
+  for (const message of messages) {
+    for (const block of message.content) {
+      if (block.type === "thinking") {
+        counts.set("thought", (counts.get("thought") ?? 0) + 1);
+      } else if (block.type === "toolCall") {
+        const category = CATEGORY_BY_TOOL[block.name] ?? "tool";
+        counts.set(category, (counts.get(category) ?? 0) + 1);
+      }
     }
   }
   const parts: string[] = [];
@@ -293,6 +296,27 @@ function groupSummary(message: AssistantMessage): string {
     if (count) parts.push(`${count} ${category}${count > 1 ? "s" : ""}`);
   }
   return `+ ${parts.join(", ")}`;
+}
+
+/** A non-empty text block; assistant text ends a foldable run. */
+function hasTextBlock(message: AssistantMessage): boolean {
+  return message.content.some((block) => block.type === "text" && (block.text ?? "").trim() !== "");
+}
+
+/** Entries that end a foldable run: user messages, assistant text, compaction
+ *  and custom message content. Tool results, tool-call customs and entry-kind
+ *  metadata sit inside a run without breaking it. */
+function isRunTerminator(entry: SessionEntry): boolean {
+  switch (entry.type) {
+    case "message":
+      return entry.message.role === "user" || (entry.message.role === "assistant" && hasTextBlock(entry.message));
+    case "compaction":
+    case "branch_summary":
+    case "custom_message":
+      return true;
+    default:
+      return false;
+  }
 }
 
 interface ToolGroup {
@@ -691,6 +715,9 @@ export default function (pi: ExtensionAPI) {
   const cwd = process.cwd();
   const running = new Map<string, RowState | undefined>();
   const groups = new Map<string, ToolGroup>();
+  // A run grows while messages land one after another; every row must redraw
+  // when a message ends or its folded summary goes stale.
+  const invalidators = new Map<string, () => void>();
   // ExtensionAPI exposes no session accessor; the read-only session manager
   // arrives on every event ctx.
   let sessionManager: ExtensionContext["sessionManager"] | undefined;
@@ -709,20 +736,34 @@ export default function (pi: ExtensionAPI) {
       const entry = entries[index];
       if (entry.type !== "message" || entry.message.role !== "assistant") continue;
       const message = entry.message;
-      let head: string | undefined;
       let owner = false;
       for (const block of message.content) {
-        if (block.type !== "toolCall") continue;
-        head ??= block.id;
-        if (block.id === toolCallId) owner = true;
+        if (block.type === "toolCall" && block.id === toolCallId) owner = true;
       }
       if (!owner) continue;
+      // A run folds every consecutive thinking/tool message around the owner
+      // into one summary; text or a non-assistant entry ends it.
+      let start = index;
+      while (start > 0 && !isRunTerminator(entries[start - 1])) start--;
+      let end = index;
+      while (end + 1 < entries.length && !isRunTerminator(entries[end + 1])) end++;
+      const run: AssistantMessage[] = [];
+      for (let cursor = start; cursor <= end; cursor++) {
+        const item = entries[cursor];
+        if (item.type === "message" && item.message.role === "assistant") run.push(item.message);
+      }
+      let head: string | undefined;
+      for (const message of run) {
+        for (const block of message.content) {
+          if (block.type === "toolCall") head ??= block.id;
+        }
+      }
       const group: ToolGroup = {
         entry,
-        signature: groupSignature(entry),
+        signature: `${entries[start].id}:${entries[end].id}:${run.reduce((total, m) => total + m.content.length, 0)}`,
         isHead: head === toolCallId,
-        complete: messageComplete(message),
-        summary: groupSummary(message),
+        complete: run.every((m) => messageComplete(m)),
+        summary: summaryOf(run),
       };
       groups.set(toolCallId, group);
       return group;
@@ -736,6 +777,7 @@ export default function (pi: ExtensionAPI) {
       renderShell: "self",
       renderCall: (args, theme, context) => {
         const row = rowState(context);
+        invalidators.set(context.toolCallId, context.invalidate);
         if (context.executionStarted) row.startedAt ??= Date.now();
         // Actual execution events exclude history rebuilding and HTML export's
         // partial call context: only a toolCallId live in `running` pulses or
@@ -775,6 +817,11 @@ export default function (pi: ExtensionAPI) {
   pi.on("session_start", (_event, ctx) => {
     sessionManager = ctx.sessionManager;
     groups.clear();
+    invalidators.clear();
+  });
+  pi.on("message_end", () => {
+    groups.clear();
+    for (const invalidate of invalidators.values()) invalidate();
   });
   pi.on("agent_start", (_event, ctx) => {
     sessionManager = ctx.sessionManager;
@@ -792,6 +839,7 @@ export default function (pi: ExtensionAPI) {
     for (const row of running.values()) if (row) stopRowPulse(row);
     running.clear();
     groups.clear();
+    invalidators.clear();
     sessionManager = undefined;
   });
 
