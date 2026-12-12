@@ -29,7 +29,10 @@
   "compaction": {
     "enabled": true,
     "reserveTokens": 16384,
-    "keepRecentTokens": 20000
+    "keepRecentTokens": 20000,
+    "modelOverrides": {
+      "basalt-qwen4/Qwen4-35B-A3B": { "reserveTokens": 32768 }
+    }
   },
   "enableInstallTelemetry": false,
   "treeFilterMode": "default",

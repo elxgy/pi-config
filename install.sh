@@ -63,6 +63,8 @@ mkdir -p "$AGENT_DIR/extensions"
 # Retired chrome extensions: a stale copy next to the source keeps loading.
 rm -f "$AGENT_DIR/extensions/dashboard.ts" "$AGENT_DIR/extensions/spike-shell.ts"
 cp "$TMP/repo/agent/extensions/builtin-tool-renderer.ts" "$AGENT_DIR/extensions/builtin-tool-renderer.ts"
+cp "$TMP/repo/agent/extensions/pengus-context.ts" "$AGENT_DIR/extensions/pengus-context.ts"
+cp "$TMP/repo/agent/extensions/pengus-jobs.ts" "$AGENT_DIR/extensions/pengus-jobs.ts"
 cp "$TMP/repo/agent/extensions/pengus-shell.ts" "$AGENT_DIR/extensions/pengus-shell.ts"
 cp "$TMP/repo/agent/extensions/pengus-questions.ts" "$AGENT_DIR/extensions/pengus-questions.ts"
 cp "$TMP/repo/agent/extensions/pengus-todo.ts" "$AGENT_DIR/extensions/pengus-todo.ts"
