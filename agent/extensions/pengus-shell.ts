@@ -27,13 +27,14 @@ import type {
   ToolRenderers,
 } from "@earendil-works/pi-coding-agent";
 import {
-  AssistantMessageComponent, copyToClipboard, CustomEditor, getAgentDir, ToolExecutionComponent, UserMessageComponent,
+  AssistantMessageComponent, copyToClipboard, CustomEditor, CustomMessageComponent, getAgentDir, ToolExecutionComponent, UserMessageComponent,
 } from "@earendil-works/pi-coding-agent";
 import type { MarkdownTransformContext } from "@earendil-works/pi-coding-agent";
 import type { AssistantMessage, Usage } from "@earendil-works/pi-ai";
 import { replayFromBranch, replaySoLPlan } from "./pengus-todo/state/replay.ts";
 import { selectTodoSidebar } from "./pengus-todo/state/selectors.ts";
 import { modalBackdrop, SHELL_MODAL } from "./pengus-ui/modal.ts";
+import { indexToolGroups, type ToolGroup } from "./pengus-ui/tool-groups.ts";
 import { registerThinkingLink, setThinkingVisibilityFor, type ThinkingLinkComponent } from "./pengus-ui/thinking-link.ts";
 import {
   backgroundAnsi,
@@ -1523,7 +1524,10 @@ function patch<T extends object, K extends keyof T>(target: T, key: K, value: T[
 type ToolRenderInternals = {
   result?: { isError?: boolean };
   expanded: boolean;
+  isPartial?: boolean;
+  outputPad?: number;
   toolCallId?: string;
+  handleMouse(event: TuiMouseEvent): unknown;
   setExpanded(expanded: boolean): void;
   createResultRegion(component: Component): Component;
   render(width: number): string[];
@@ -1546,6 +1550,7 @@ function installCopyButtons(options: {
   getTheme: () => Theme;
   getTintRatio: () => number;
   getTranscriptGutter: () => number;
+  getSessionManager: () => ExtensionContext["sessionManager"] | undefined;
   isEnabled: () => boolean;
 }): { cleanup: () => void; refresh: () => void } {
   // SAFETY: Pi's own prototype — the private fields listed in
@@ -1557,6 +1562,26 @@ function installCopyButtons(options: {
   // SAFETY: prototype cast, same invariant as markdownProto above.
   const altScreenProto = TuiAltScreen.prototype as unknown as AltScreenInternals;
 
+  const toolComponents = new Map<string, ToolRenderInternals>();
+  let groupIndex: { leaf: string | null; groups: Map<string, ToolGroup> } | undefined;
+  const groupFor = (id: string | undefined) => {
+    const session = options.getSessionManager();
+    if (!session || !id) return undefined;
+    const leaf = session.getLeafId();
+    if (!groupIndex || groupIndex.leaf !== leaf) {
+      groupIndex = { leaf, groups: indexToolGroups(session.getBranch()) };
+    }
+    return groupIndex.groups.get(id);
+  };
+  const toggleTools = (tool: ToolRenderInternals) => {
+    const expanded = !tool.expanded;
+    tool.setExpanded(expanded);
+    for (const id of groupFor(tool.toolCallId)?.ids ?? []) {
+      const member = toolComponents.get(id);
+      if (member && member !== tool) member.setExpanded(expanded);
+    }
+    options.getTui()?.requestRender();
+  };
   const refresh = () => {
     press = undefined;
     const tui = options.getTui();
@@ -1596,6 +1621,16 @@ function installCopyButtons(options: {
   const originalCompositeOverlays = altScreenProto.compositeOverlays;
 
   const restores = [
+    (() => {
+      const prototype = CustomMessageComponent.prototype as unknown as {
+        message: { customType: string };
+        render(width: number): string[];
+      };
+      const originalRender = prototype.render;
+      return patch(prototype, "render", function (width) {
+        return this.message.customType === "pengus-meter" ? [] : originalRender.call(this, width);
+      });
+    })(),
     patch(altScreenProto, "compositeOverlays", function (this: AltScreenInternals, lines, width, height) {
       const dimmed = active() && this.children === options.getTui()?.children
         && this.overlayStack?.some((entry) => !entry.hidden && entry.component[SHELL_MODAL]);
@@ -1807,9 +1842,19 @@ function installCopyButtons(options: {
       const toolProto = ToolExecutionComponent.prototype as unknown as ToolRenderInternals;
       const originalToolRender = toolProto.render;
       return patch(toolProto, "render", function (this: ToolRenderInternals, width: number): string[] {
-        const lines = originalToolRender.call(this, width);
-        if (!active()) return lines;
+        if (!active()) return originalToolRender.call(this, width);
+        if (width <= 0) return [];
+        if (this.toolCallId) toolComponents.set(this.toolCallId, this);
         const toolTheme = options.getTheme();
+        const group = !this.expanded && !this.isPartial ? groupFor(this.toolCallId) : undefined;
+        if (group) {
+          if (group.ids[0] !== this.toolCallId) return [];
+          const padding = " ".repeat(Math.min(this.outputPad ?? 0, width - 1));
+          return ["", truncateToWidth(padding + toolTheme.fg("dim", group.summary), width, "…")];
+        }
+        const lines = originalToolRender.call(this, width).map((line) =>
+          line.includes("\x1b_G") || line.includes("\x1b]1337;File=") || visibleWidth(line) <= width
+            ? line : truncateToWidth(line, width, "…"));
         const bg = this.result === undefined ? "toolPendingBg"
           : this.result.isError ? "toolErrorBg" : "toolSuccessBg";
         const bgAnsi = backgroundAnsi(toolTheme.colors[bg], toolTheme.getColorMode());
@@ -1841,13 +1886,23 @@ function installCopyButtons(options: {
       // click region; the patch keeps its MouseRegion contract and drops only
       // the "needs a result" gate so empty and in-flight rows stay clickable.
       const toolProto = ToolExecutionComponent.prototype as unknown as ToolRenderInternals;
-      return patch(toolProto, "createResultRegion", function (this: ToolRenderInternals, component) {
+      const originalMouse = toolProto.handleMouse;
+      const restoreMouse = patch(toolProto, "handleMouse", function (this: ToolRenderInternals, event) {
+        const group = active() && !this.expanded && !this.isPartial ? groupFor(this.toolCallId) : undefined;
+        if (!group) return originalMouse.call(this, event);
+        if (event.type !== "click" || event.button !== "left" || event.y !== 1 || group.ids[0] !== this.toolCallId) return undefined;
+        toggleTools(this);
+        return { handled: true };
+      });
+      const restoreRegion = patch(toolProto, "createResultRegion", function (this: ToolRenderInternals, component) {
         return new MouseRegion(component, (event: TuiMouseEvent) => {
           if (event.type !== "click" || event.button !== "left") return undefined;
-          this.setExpanded(!this.expanded);
+          if (active()) toggleTools(this);
+          else this.setExpanded(!this.expanded);
           return { handled: true };
         });
       });
+      return () => { restoreRegion(); restoreMouse(); };
     })(),
     // The expansion flag also drives thinking visibility: collapsing a group
     // folds the thought back into the summary count, expanding reveals it.
@@ -1936,6 +1991,12 @@ const TOOL_LABELS = {
   ls: "LS",
   codemode: "Codemode",
   tool_search: "Tool Search",
+  colab_setup: "Colab setup",
+  colab_new: "Colab new runtime",
+  colab_exec: "Colab exec",
+  colab_stop: "Colab stop",
+  colab_files: "Colab transfer",
+  colab_run: "Colab run",
 } satisfies Record<string, string>;
 
 // builtin-tool-renderer.ts re-registers these under the same names; it owns
@@ -2479,6 +2540,9 @@ export default function pengusShell(pi: ExtensionAPI): void {
   let editorBaseCaptured = false;
 
 
+  pi.on("context", (event) => ({
+    messages: event.messages.filter((message) => message.role !== "custom" || message.customType !== "pengus-meter"),
+  }));
   registerCompactToolViews(pi);
   pi.registerMarkdownTransformer(markCopyScope);
 
@@ -2614,6 +2678,7 @@ export default function pengusShell(pi: ExtensionAPI): void {
     if (ctx.mode !== "tui") return;
     copyButtons ??= installCopyButtons({
       getTui: () => liveTui,
+      getSessionManager: () => lastCtx?.sessionManager,
       getTheme: () => liveTheme ?? ctx.ui.theme,
       getTintRatio: () => shellConfig.bubbleTintRatio,
       getTranscriptGutter: () => {
@@ -2810,6 +2875,7 @@ export default function pengusShell(pi: ExtensionAPI): void {
     activeTools.delete(event.toolCallId);
     nudge();
   });
+  pi.on("turn_end", () => { nudge(); });
   pi.on("agent_end", (_event, ctx) => {
     lastCtx = ctx;
     refreshSnapshot();

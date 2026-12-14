@@ -7,45 +7,24 @@
  * name, so re-registration keeps them visible to subagents. Execute resolves
  * paths against ctx.cwd, so the captured cwd is only a fallback.
  *
- * Grammar per tool call:
- *  1. RUNNING (in flight) — the expanded view, live: pulsing glyph with the
- *     Running elapsed, the FULL command/args wrapped at word boundaries, and
- *     for bash the partial output as a tail window (RUNNING_TAIL lines).
- *  2. FINISHED + COLLAPSED — the first tool call of an assistant message
- *     renders ONE dim group summary row ("+ 1 command, 1 thought, 1 read,
- *     1 tool") counted from that message's session-entry blocks; every other
- *     call of the message renders a stable empty row. While the message entry
- *     is still streaming (no stopReason completion marker) the old compact
- *     flat row is the fallback so in-flight messages stay readable.
- *  3. FINISHED + EXPANDED — the full card, uncapped: complete file content
- *     with line numbers, complete diffs with +/− stats, every grep hit, every
- *     path, every ls entry, complete bash output. Error styling and duration
- *     stay where the collapsed grammar kept them.
- *
- * Grouping is memoized per toolCallId from pi's session entries (the session
- * manager arrives on event ctx — ExtensionAPI exposes no direct accessor).
- * Entries are append-only and a completed message's entry is immutable, so a
- * memo is only stale when the entry id + content-length signature changes.
+ * The shell groups finished calls. These renderers provide the live and
+ * expanded cards, plus a one-line fallback outside the shell.
  */
 
 import type {
   BashToolDetails,
   EditToolDetails,
   ExtensionAPI,
-  ExtensionContext,
   FindToolDetails,
   GrepToolDetails,
   LsToolDetails,
   ReadToolDetails,
-  SessionMessageEntry,
-  SessionEntry,
   Theme,
   ThemeBg,
   ThemeColor,
   ToolDefinition,
   ToolRenderers,
 } from "@earendil-works/pi-coding-agent";
-import type { AssistantMessage } from "@earendil-works/pi-ai";
 import {
   createBashToolDefinition,
   createEditToolDefinition,
@@ -263,85 +242,6 @@ function stashSummary(
   }
 }
 
-// ------------------------------------------------------------- grouping
-// The head tool call of an assistant message carries the message's group
-// summary; the counts come from the message's session-entry blocks.
-
-const CATEGORY_BY_TOOL: Record<string, string> = {
-  bash: "command",
-  read: "read",
-  write: "write",
-  edit: "edit",
-  grep: "grep",
-  find: "find",
-  ls: "list",
-};
-const CATEGORY_ORDER = ["command", "thought", "read", "write", "edit", "grep", "find", "list", "tool"];
-
-function summaryOf(messages: AssistantMessage[]): string {
-  const counts = new Map<string, number>();
-  for (const message of messages) {
-    for (const block of message.content) {
-      if (block.type === "thinking") {
-        counts.set("thought", (counts.get("thought") ?? 0) + 1);
-      } else if (block.type === "toolCall") {
-        const category = CATEGORY_BY_TOOL[block.name] ?? "tool";
-        counts.set(category, (counts.get(category) ?? 0) + 1);
-      }
-    }
-  }
-  const parts: string[] = [];
-  for (const category of CATEGORY_ORDER) {
-    const count = counts.get(category);
-    if (count) parts.push(`${count} ${category}${count > 1 ? "s" : ""}`);
-  }
-  return `+ ${parts.join(", ")}`;
-}
-
-/** A non-empty text block; assistant text ends a foldable run. */
-function hasTextBlock(message: AssistantMessage): boolean {
-  return message.content.some((block) => block.type === "text" && (block.text ?? "").trim() !== "");
-}
-
-/** Entries that end a foldable run: user messages, assistant text, compaction
- *  and custom message content. Tool results, tool-call customs and entry-kind
- *  metadata sit inside a run without breaking it. */
-function isRunTerminator(entry: SessionEntry): boolean {
-  switch (entry.type) {
-    case "message":
-      return entry.message.role === "user" || (entry.message.role === "assistant" && hasTextBlock(entry.message));
-    case "compaction":
-    case "branch_summary":
-    case "custom_message":
-      return true;
-    default:
-      return false;
-  }
-}
-
-interface ToolGroup {
-  entry: SessionMessageEntry;
-  signature: string;
-  isHead: boolean;
-  complete: boolean;
-  summary: string;
-}
-
-function groupSignature(entry: SessionMessageEntry): string {
-  const message = entry.message;
-  return `${entry.id}:${message.role === "assistant" ? message.content.length : 0}`;
-}
-
-// stopReason "pending" marks a message that has not finished (proxy path);
-// anything else is a completion marker.
-function messageComplete(message: AssistantMessage): boolean {
-  return message.stopReason !== undefined && message.stopReason !== "pending";
-}
-
-// ------------------------------------------------------- collapsed rows
-// Fallback row for messages whose entry is missing or still streaming, and
-// the head's group summary row once the message is complete.
-
 function flatCallRow(theme: Theme, context: RenderContext, label: string, detail: string): Component {
   const row = rowState(context);
   const pad = " ".repeat(context.outputPad);
@@ -350,11 +250,6 @@ function flatCallRow(theme: Theme, context: RenderContext, label: string, detail
     return [pad + theme.fg("dim", GLYPH) + " " + theme.fg("dim", label)
       + (detail ? theme.fg("dim", ` (${detail})`) : "") + summary];
   }, theme);
-}
-
-function summaryRow(theme: Theme, context: RenderContext, summary: string): Component {
-  const pad = " ".repeat(context.outputPad);
-  return stableLines(() => [pad + theme.fg("dim", summary)], theme);
 }
 
 // ------------------------------------------------------------- summaries
@@ -714,86 +609,22 @@ const CREATE_BY_NAME: Record<string, (cwd: string) => ToolDefinition<any, any, a
 export default function (pi: ExtensionAPI) {
   const cwd = process.cwd();
   const running = new Map<string, RowState | undefined>();
-  const groups = new Map<string, ToolGroup>();
-  // A run grows while messages land one after another; every row must redraw
-  // when a message ends or its folded summary goes stale.
-  const invalidators = new Map<string, () => void>();
-  // ExtensionAPI exposes no session accessor; the read-only session manager
-  // arrives on every event ctx.
-  let sessionManager: ExtensionContext["sessionManager"] | undefined;
-
-  function findGroup(toolCallId: string): ToolGroup | undefined {
-    const memo = groups.get(toolCallId);
-    if (memo) {
-      // Entries are append-only; a completed message's entry is immutable, so
-      // only a changed id + content-length signature can stale the memo.
-      if (groupSignature(memo.entry) === memo.signature) return memo;
-      groups.delete(toolCallId);
-    }
-    const entries = sessionManager?.getEntries();
-    if (!entries) return undefined;
-    for (let index = entries.length - 1; index >= 0; index--) {
-      const entry = entries[index];
-      if (entry.type !== "message" || entry.message.role !== "assistant") continue;
-      const message = entry.message;
-      let owner = false;
-      for (const block of message.content) {
-        if (block.type === "toolCall" && block.id === toolCallId) owner = true;
-      }
-      if (!owner) continue;
-      // A run folds every consecutive thinking/tool message around the owner
-      // into one summary; text or a non-assistant entry ends it.
-      let start = index;
-      while (start > 0 && !isRunTerminator(entries[start - 1])) start--;
-      let end = index;
-      while (end + 1 < entries.length && !isRunTerminator(entries[end + 1])) end++;
-      const run: AssistantMessage[] = [];
-      for (let cursor = start; cursor <= end; cursor++) {
-        const item = entries[cursor];
-        if (item.type === "message" && item.message.role === "assistant") run.push(item.message);
-      }
-      let head: string | undefined;
-      for (const message of run) {
-        for (const block of message.content) {
-          if (block.type === "toolCall") head ??= block.id;
-        }
-      }
-      const group: ToolGroup = {
-        entry,
-        signature: `${entries[start].id}:${entries[end].id}:${run.reduce((total, m) => total + m.content.length, 0)}`,
-        isHead: head === toolCallId,
-        complete: run.every((m) => messageComplete(m)),
-        summary: summaryOf(run),
-      };
-      groups.set(toolCallId, group);
-      return group;
-    }
-    return undefined;
-  }
-
   function registerBuiltin(definition: ToolDefinition<any, any, any>, face: ToolFace): void {
     pi.registerTool({
       ...definition,
       renderShell: "self",
       renderCall: (args, theme, context) => {
         const row = rowState(context);
-        invalidators.set(context.toolCallId, context.invalidate);
         if (context.executionStarted) row.startedAt ??= Date.now();
         // Actual execution events exclude history rebuilding and HTML export's
         // partial call context: only a toolCallId live in `running` pulses or
         // shows the running card.
         const live = context.executionStarted && context.isPartial && !context.isError
           && running.has(context.toolCallId);
-        const group = findGroup(context.toolCallId);
         const call = face.call(args, theme);
         if (live) return runningCard(theme, context, row, running, face.label, call);
         stopRowPulse(row);
         if (context.expanded) return expandedCallCard(theme, context, row, call);
-        if (group?.complete) {
-          return group.isHead
-            ? summaryRow(theme, context, group.summary)
-            : stableLines(() => [], theme);
-        }
         return flatCallRow(theme, context, face.label, face.detail(args));
       },
 
@@ -814,20 +645,7 @@ export default function (pi: ExtensionAPI) {
     });
   }
 
-  pi.on("session_start", (_event, ctx) => {
-    sessionManager = ctx.sessionManager;
-    groups.clear();
-    invalidators.clear();
-  });
-  pi.on("message_end", () => {
-    groups.clear();
-    for (const invalidate of invalidators.values()) invalidate();
-  });
-  pi.on("agent_start", (_event, ctx) => {
-    sessionManager = ctx.sessionManager;
-  });
-  pi.on("tool_execution_start", (event, ctx) => {
-    sessionManager = ctx.sessionManager;
+  pi.on("tool_execution_start", (event) => {
     running.set(event.toolCallId, undefined);
   });
   pi.on("tool_execution_end", (event) => {
@@ -838,9 +656,6 @@ export default function (pi: ExtensionAPI) {
   pi.on("session_shutdown", () => {
     for (const row of running.values()) if (row) stopRowPulse(row);
     running.clear();
-    groups.clear();
-    invalidators.clear();
-    sessionManager = undefined;
   });
 
   for (const [name, face] of Object.entries(FACES)) {
